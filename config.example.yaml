@@ -74,3 +74,7 @@ server:
 
 processing:
   auto_start: false              # 停止录制后是否自动开始会后处理
+
+update:
+  auto_check: false              # 启动时是否在后台检查 GitHub 新版本（只提示，不下载、不安装）
+  repo: fenghaichao/meeting-recorder

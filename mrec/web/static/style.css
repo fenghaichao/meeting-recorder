@@ -2697,6 +2697,10 @@ code, kbd, pre {
   line-height: 1.7;
 }
 .modal-warn .icon { width: 15px; height: 15px; margin-top: 2px; flex: 0 0 auto; }
+.import-field { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; min-width: 0; }
+.import-field > .field-label { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; color: var(--ink-soft); }
+.import-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.modal-body .modal-warn { margin-top: 14px; }
 .modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .lightbox { padding: 18px; }
@@ -3099,3 +3103,21 @@ code, kbd, pre {
   .detail-meta-item:nth-child(even) { padding: 0; border-left: 0; border-top: 0; }
   .detail-meta-item + .detail-meta-item { padding-top: 11px; border-top: 1px dashed var(--line); }
 }
+
+/* Update banner: a quiet, dismissible notice on the history page */
+.update-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border-color: rgba(157, 103, 41, 0.28);
+  background: linear-gradient(120deg, var(--amber-soft), var(--surface));
+}
+.update-banner-icon { display: inline-flex; color: var(--amber); flex-shrink: 0; }
+.update-banner-icon .icon { width: 20px; height: 20px; }
+.update-banner-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 260px; }
+.update-banner-copy strong { font-size: 13.5px; color: var(--ink); }
+.update-banner-copy span { font-size: 12px; color: var(--muted); }
+.update-banner .btn { flex-shrink: 0; }

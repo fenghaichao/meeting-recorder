@@ -584,6 +584,8 @@ def _fake_media(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def fake_probe(path: Any, **kwargs: Any) -> float:
         name = Path(path).name
+        if name.startswith("mixed"):
+            return 30.0
         if name.startswith("sys"):
             return 100.0
         if name.startswith("mic"):
@@ -1004,3 +1006,38 @@ def test_pipeline_with_real_report_builder(tmp_path: Path, monkeypatch: pytest.M
     assert state["stages"]["report"]["status"] == "done"
     assert state["files"]["report"] == str(directory / "report.html")
     assert not (directory / "audio/sys.wav").exists()
+
+
+def test_resolve_tracks_maps_recorded_and_imported_audio() -> None:
+    from mrec.ai.pipeline import _resolve_tracks
+
+    assert _resolve_tracks(None) == [("sys", "other"), ("mic", "me")]
+    assert _resolve_tracks({}) == [("sys", "other"), ("mic", "me")]
+    assert _resolve_tracks({"sys": {}, "mic": {}}) == [("sys", "other"), ("mic", "me")]
+    # 导入视频只有混合音轨，无法区分说话人。
+    assert _resolve_tracks({"mixed": {"file": "audio/mixed.wav"}}) == [("mixed", "unknown")]
+    # 未知轨名不谎称是「对方」。
+    assert _resolve_tracks({"custom": {}}) == [("custom", "unknown")]
+
+
+def test_pipeline_imported_mixed_track_marks_unknown_speaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, sid, provider, config, _ = _make_env(tmp_path, monkeypatch, frames=False)
+    directory = store.session_dir(sid)
+    meta = store.read_meta(sid)
+    meta["audio"] = {
+        "mixed": {"file": "audio/mixed.wav", "format": "wav", "rate": 16000, "channels": 1, "offset_ms": 0}
+    }
+    store.write_meta(sid, meta)
+    (directory / "audio/mixed.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    transcript = store.read_json(directory / "transcript.json")
+    assert [track["track"] for track in transcript["tracks"]] == ["mixed"]
+    assert [segment["speaker"] for segment in transcript["segments"]] == ["unknown"]
+    assert provider.asr_calls == [("asr", "mixed_0.flac")]
+    assert not (directory / "audio/mixed.wav").exists()
+    assert (directory / "audio/mixed.flac").is_file()

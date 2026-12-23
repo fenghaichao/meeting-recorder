@@ -17,11 +17,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from mrec import __version__
 from mrec.capture.audio_test import test_audio_device
 from mrec.capture.com import ensure_com_initialized
 from mrec.capture.devices import DeviceError, list_audio_devices
 from mrec.capture.service import RecorderService, ServiceError
 from mrec.core import ConfigError, ConfigManager, EventBus, SessionNotFound, SessionStore
+from mrec.update import DEFAULT_REPO, UpdateChecker
 
 REPORT_FILES = {
     "html": ("report.html", "text/html; charset=utf-8"),
@@ -38,6 +40,13 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 class RecordStartBody(BaseModel):
     title: str | None = Field(default=None, max_length=120)
+
+
+class ImportBody(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    title: str | None = Field(default=None, max_length=120)
+    frame_interval_s: int = Field(default=60, ge=1, le=3600)
+    max_frames: int = Field(default=30, ge=1, le=500)
 
 
 def _data_dir(config_manager: ConfigManager) -> Path:
@@ -84,21 +93,30 @@ def create_app(
         bus = bus or service.bus
     assert config_manager is not None and store is not None and bus is not None
     static_root = Path(static_dir) if static_dir else Path(__file__).parent / "web" / "static"
+    update_cfg = config_manager.resolved.get("update", {})
+    update_checker = UpdateChecker(
+        repo=str(update_cfg.get("repo") or DEFAULT_REPO),
+        current=__version__,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         # 主线程持有 COM 公寓（MTA），让音频设备枚举在整个进程生命周期内可用。
         ensure_com_initialized()
+        # 更新检查是可选的外部请求，默认关闭；只提示，不下载、不安装。
+        if bool(update_cfg.get("auto_check")):
+            update_checker.check_in_background()
         try:
             yield
         finally:
             service.shutdown()
 
-    app = FastAPI(title="mrec", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="mrec", version=__version__, lifespan=lifespan)
     app.state.service = service
     app.state.config = config_manager
     app.state.store = store
     app.state.bus = bus
+    app.state.update = update_checker
 
     @app.exception_handler(ServiceError)
     async def service_error_handler(_: Request, exc: ServiceError):
@@ -155,6 +173,15 @@ def create_app(
     @app.post("/api/record/mark")
     def api_mark() -> dict[str, Any]:
         return service.mark()
+
+    @app.post("/api/import")
+    def api_import(body: ImportBody) -> dict[str, Any]:
+        return service.start_import(
+            body.path,
+            title=body.title,
+            frame_interval_s=body.frame_interval_s,
+            max_frames=body.max_frames,
+        )
 
     @app.delete("/api/sessions/{session_id}")
     def api_delete_session(session_id: str) -> dict[str, Any]:
@@ -252,7 +279,7 @@ def create_app(
     @app.get("/api/sessions/{session_id}/audio/{filename}")
     def api_audio(session_id: str, filename: str) -> FileResponse:
         require_session(session_id)
-        if filename not in {"sys.wav", "mic.wav", "sys.flac", "mic.flac"}:
+        if filename not in {"sys.wav", "mic.wav", "sys.flac", "mic.flac", "mixed.wav", "mixed.flac"}:
             raise HTTPException(status_code=400, detail="音频文件名不合法")
         base = store.session_dir(session_id) / "audio"
         path = _safe_child(base, filename)
@@ -290,6 +317,15 @@ def create_app(
             return test_role_connection(role, role_cfg)
         except Exception as exc:  # 连接测试应返回结果而不是 500
             return {"ok": False, "message": f"连接测试失败：{exc}", "latency_ms": 0}
+
+    # ---------- 更新提示 ----------
+    @app.get("/api/update")
+    def api_update() -> dict[str, Any]:
+        return update_checker.snapshot()
+
+    @app.post("/api/update/check")
+    def api_update_check() -> dict[str, Any]:
+        return update_checker.check()
 
     # ---------- 音频设备 ----------
     @app.get("/api/audio/devices")

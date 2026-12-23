@@ -35,9 +35,30 @@ from .summary import (
 )
 
 _TRACKS: tuple[tuple[str, str], ...] = (("sys", "other"), ("mic", "me"))
+_TRACK_SPEAKERS: dict[str, str] = {"sys": "other", "mic": "me"}
 _STAGE_ORDER = ("prepare", "audio", "asr", "ocr", "vision", "summary", "report", "cleanup")
 _REQUIRED_ROLE_FIELDS = ("base_url", "api_key", "model")
 _SAFE_FRAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _resolve_tracks(meta_audio: Any) -> list[tuple[str, str]]:
+    """按会话声明的音轨确定转写轨列表与说话人标记。
+
+    实时录制声明 ``sys``（系统声）与 ``mic``（麦克风）；导入已有视频时两路声音
+    已经混在一起，只有 ``mixed`` 一条轨，说话人标为 ``unknown``（报告显示
+    「未知说话人」），避免谎称是某一方。
+    """
+
+    if isinstance(meta_audio, Mapping) and meta_audio:
+        tracks: list[tuple[str, str]] = []
+        for key in meta_audio:
+            name = str(key).strip()
+            if not name:
+                continue
+            tracks.append((name, _TRACK_SPEAKERS.get(name, "unknown")))
+        if tracks:
+            return tracks
+    return list(_TRACKS)
 
 
 def _call_with_supported_kwargs(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -392,10 +413,11 @@ class Pipeline:
 
             frames_records = self.store.read_jsonl(session_id, "frames.jsonl")
             meta_audio = meta.get("audio") if isinstance(meta.get("audio"), Mapping) else {}
+            tracks = _resolve_tracks(meta_audio)
 
             # 预检：存在音频时必须配置 ASR；LLM 纪要始终必需。先校验再产生任何调用。
             audio_plans: list[dict[str, Any] | None] = []
-            for track, speaker in _TRACKS:
+            for track, speaker in tracks:
                 wav = audio_dir / f"{track}.wav"
                 flac = audio_dir / f"{track}.flac"
                 has_wav = wav.is_file()
@@ -498,7 +520,7 @@ class Pipeline:
                         "segments": [],
                     }
                 )
-            for track, _speaker in _TRACKS:
+            for track, _speaker in tracks:
                 if not any(item["track"] == track for item in track_work):
                     self._warn(session_id, state, f"未找到 {track} 音轨音频，跳过 ASR")
             self._complete_stage(session_id, state, "audio", 15, "音频准备完成")
@@ -863,7 +885,7 @@ class Pipeline:
             # ---------- 清理 WAV（仅在所有步骤成功且报告存在后） ----------
             self._enter_stage(session_id, state, "cleanup", 97, "清理临时 WAV" if not keep_wav else "保留原始 WAV")
             if not keep_wav:
-                for track, _speaker in _TRACKS:
+                for track, _speaker in tracks:
                     wav_path = audio_dir / f"{track}.wav"
                     if wav_path.exists():
                         try:

@@ -366,3 +366,67 @@ def test_audio_test_route_blocks_while_recording(app_env, monkeypatch):
     assert result.status_code == 409
     assert "录制进行中" in result.json()["detail"]
     client.post("/api/record/stop")
+
+
+def test_import_api_runs_pipeline_and_serves_mixed_audio(app_env, tmp_path, monkeypatch):
+    client, service, store, *_ = app_env
+
+    def fake_import(source, store, *, session_id=None, title=None, options=None, on_progress=None):
+        if on_progress is not None:
+            on_progress("frames", 20, "替身抽帧")
+        directory = store.session_dir(session_id)
+        (directory / "audio").mkdir(parents=True, exist_ok=True)
+        (directory / "audio" / "mixed.wav").write_bytes(b"RIFF-mixed")
+        meta = store.read_meta(session_id)
+        meta["status"] = "stopped"
+        meta["source"] = "import"
+        meta["audio"] = {"mixed": {"file": "audio/mixed.wav", "offset_ms": 0}}
+        store.write_meta(session_id, meta)
+        return meta
+
+    monkeypatch.setattr("mrec.capture.import_video.import_video", fake_import)
+    video = tmp_path / "talk.mp4"
+    video.write_bytes(b"fake-video")
+
+    response = client.post(
+        "/api/import",
+        json={"path": str(video), "title": "导入的会议", "frame_interval_s": 10, "max_frames": 5},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "processing"
+    sid = body["session_id"]
+    service.wait_for_processing(5)
+
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["status"] == "done"
+    assert detail["meta"]["source"] == "import"
+    audio = client.get(f"/api/sessions/{sid}/audio/mixed.wav")
+    assert audio.status_code == 200
+    assert audio.content == b"RIFF-mixed"
+    assert client.post("/api/import", json={"path": ""}).status_code == 422
+
+
+def test_update_api_reports_status_and_runs_check(app_env):
+    client, *_ = app_env
+    initial = client.get("/api/update").json()
+    assert initial["ok"] is False
+    assert initial["checking"] is False
+
+    client.app.state.update._fetcher = lambda: {
+        "ok": True,
+        "current": "0.1.0",
+        "latest": "0.2.0",
+        "tag": "v0.2.0",
+        "update_available": True,
+        "url": "https://example.invalid/release",
+        "published_at": None,
+        "notes": "",
+        "error": None,
+    }
+    result = client.post("/api/update/check").json()
+    assert result["ok"] is True
+    assert result["latest"] == "0.2.0"
+    cached = client.get("/api/update").json()
+    assert cached["update_available"] is True
+    assert cached["checking"] is False

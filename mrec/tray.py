@@ -11,7 +11,7 @@ import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -25,6 +25,7 @@ WM_CONTEXTMENU = 0x007B
 
 ID_OPEN = 1
 ID_EXIT = 2
+ID_IMPORT = 3
 TRAY_UID = 1
 TRAY_TIP = "mrec 会议记录器 · 双击打开控制台"
 
@@ -35,6 +36,46 @@ def icon_path() -> Path:
 
 def open_browser(url: str) -> None:
     webbrowser.open(url, new=2)
+
+
+def choose_video_file() -> str | None:
+    """弹出系统文件对话框选择要导入的视频；取消时返回 None。"""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        path = filedialog.askopenfilename(
+            title="选择要导入的视频",
+            filetypes=[
+                ("视频文件", "*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.wmv *.ts *.mpg *.mpeg"),
+                ("所有文件", "*.*"),
+            ],
+        )
+    finally:
+        root.destroy()
+    return path or None
+
+
+def request_import(url: str, path: str, *, timeout: float = 15.0) -> dict[str, Any]:
+    """调用本机服务的 /api/import 开始导入。"""
+    payload = json.dumps({"path": path}, ensure_ascii=False).encode("utf-8")
+    request = Request(
+        f"{url.rstrip('/')}/api/import",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        data = json.load(response)
+    return data if isinstance(data, dict) else {}
 
 
 def is_mrec_running(url: str, *, timeout: float = 0.6) -> bool:
@@ -259,8 +300,24 @@ class TrayApplication:
     def _run_menu_command(self, command: int) -> None:
         if command == ID_OPEN:
             self.activate()
+        elif command == ID_IMPORT:
+            self.import_video()
         elif command == ID_EXIT:
             self.request_exit()
+
+    def import_video(self) -> None:
+        """选择视频文件并开始导入，完成后打开对应会话页面。"""
+        path = choose_video_file()
+        if not path:
+            return
+        try:
+            result = request_import(self.url, path)
+        except Exception as exc:
+            show_error_dialog(f"导入视频失败：{exc}")
+            return
+        session_id = str(result.get("session_id") or "")
+        target = f"{self.url.rstrip('/')}/#/session/{session_id}" if session_id else self.url
+        self._browser_open(target)
 
     def _load_icon(self) -> Any:
         if self._icon_file.is_file():
@@ -293,6 +350,7 @@ class TrayApplication:
             if not menu:
                 return
             _user32.AppendMenuW(menu, 0x0000, ID_OPEN, "打开 mrec 控制台")
+            _user32.AppendMenuW(menu, 0x0000, ID_IMPORT, "导入已有视频…")
             _user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
             _user32.AppendMenuW(menu, 0x0000, ID_EXIT, "退出 mrec")
             point = wintypes.POINT()

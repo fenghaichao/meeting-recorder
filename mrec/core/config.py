@@ -95,6 +95,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "processing": {
         "auto_start": False,
     },
+    "update": {
+        "auto_check": False,
+        "repo": "fenghaichao/meeting-recorder",
+    },
 }
 
 
@@ -135,7 +139,7 @@ def validate_config(config: dict[str, Any]) -> None:
     """校验已合并的配置；失败抛出 ConfigError。"""
     if not isinstance(config, dict):
         raise ConfigError("配置根节点必须是映射")
-    for section in ("capture", "hotkeys", "ai", "server", "processing"):
+    for section in ("capture", "hotkeys", "ai", "server", "processing", "update"):
         if not isinstance(config.get(section), dict):
             raise ConfigError(f"缺少配置段：{section}")
 
@@ -198,6 +202,12 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigError("server.data_dir 不能为空")
     if not isinstance(config["processing"].get("auto_start"), bool):
         raise ConfigError("processing.auto_start 必须是布尔值")
+    update = config["update"]
+    if not isinstance(update.get("auto_check"), bool):
+        raise ConfigError("update.auto_check 必须是布尔值")
+    repo = update.get("repo")
+    if not isinstance(repo, str) or not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo.strip()):
+        raise ConfigError("update.repo 必须是 owner/name 形式")
 
 
 def load_raw_config(path: str | Path) -> dict[str, Any]:

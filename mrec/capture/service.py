@@ -459,6 +459,123 @@ class RecorderService:
             thread.start()
             return {"status": "processing", "session_id": session_id}
 
+    def start_import(
+        self,
+        path: str,
+        *,
+        title: str | None = None,
+        frame_interval_s: int = 60,
+        max_frames: int = 30,
+    ) -> dict[str, Any]:
+        """导入已有视频：建会话、抽帧抽音轨，完成后自动进入会后 AI 管线。"""
+
+        with self._lock:
+            if self._active is not None:
+                raise ServiceError("正在录制或暂停时不能导入视频，请先停止录制。")
+            if self._processing_id is not None:
+                raise ServiceError("已有会后处理任务在运行，请等待完成后再试。")
+            source = Path(path).expanduser()
+            if not source.is_file():
+                raise ServiceError(f"找不到视频文件：{source}")
+            meta = self.store.create_session(epoch_ms_now(), title)
+            session_id = str(meta["id"])
+            meta["status"] = "processing"
+            meta["source"] = "import"
+            meta["source_name"] = source.name
+            meta["source_path"] = str(source)
+            self.store.write_meta(session_id, meta)
+            self._processing_id = session_id
+            self._last_session_id = session_id
+            thread = threading.Thread(
+                target=self._run_import,
+                args=(session_id, source, title, int(frame_interval_s), int(max_frames)),
+                name=f"mrec-import-{session_id}",
+                daemon=True,
+            )
+            self._processing_thread = thread
+            self._publish_state()
+            self.bus.publish(
+                "pipeline",
+                {
+                    "session_id": session_id,
+                    "status": "processing",
+                    "stage": "import",
+                    "progress": 0,
+                    "message": f"正在导入视频：{source.name}",
+                },
+            )
+            thread.start()
+            return {"status": "processing", "session_id": session_id}
+
+    def _run_import(
+        self,
+        session_id: str,
+        source: Path,
+        title: str | None,
+        frame_interval_s: int,
+        max_frames: int,
+    ) -> None:
+        pipeline_started = False
+        try:
+            from .import_video import ImportOptions, import_video
+
+            def on_progress(stage: str, progress: int, message: str) -> None:
+                self.bus.publish(
+                    "pipeline",
+                    {
+                        "session_id": session_id,
+                        "status": "processing",
+                        "stage": stage,
+                        "progress": int(progress),
+                        "message": message,
+                    },
+                )
+
+            import_video(
+                source,
+                self.store,
+                session_id=session_id,
+                title=title,
+                options=ImportOptions(frame_interval_s=frame_interval_s, max_frames=max_frames),
+                on_progress=on_progress,
+            )
+            with self._lock:
+                meta = self.store.read_meta(session_id)
+                meta["status"] = "processing"
+                meta["error"] = None
+                self.store.write_meta(session_id, meta)
+            pipeline_started = True
+            self._run_pipeline(session_id)
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            with self._lock:
+                try:
+                    meta = self.store.read_meta(session_id)
+                    meta["status"] = "failed"
+                    meta["error"] = f"导入失败：{message}"
+                    self.store.write_meta(session_id, meta)
+                except Exception:
+                    pass
+                self.bus.publish(
+                    "pipeline",
+                    {
+                        "session_id": session_id,
+                        "status": "failed",
+                        "stage": "import",
+                        "progress": 0,
+                        "message": f"导入失败：{message}",
+                    },
+                )
+                self.bus.publish("error", {"session_id": session_id, "message": f"导入失败：{message}"})
+        finally:
+            if not pipeline_started:
+                with self._lock:
+                    if self._processing_id == session_id:
+                        self._processing_id = None
+                    self._processing_thread = None
+                    if self._active is None and self._last_session_id == session_id:
+                        self.bus.publish("state", self._state_payload_locked())
+
     def _run_pipeline(self, session_id: str) -> None:
         try:
             if self._pipeline_factory is not None:

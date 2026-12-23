@@ -29,11 +29,12 @@
   const STAGE_LABELS = {
     prepare: '准备与校验', audio: '音频准备', asr: '语音转写', ocr: '截图文字识别',
     vision: '视觉理解', summary: '纪要生成', report: '报告构建', cleanup: '清理临时文件',
+    import: '视频导入',
   };
   const REASON_LABELS = {
     manual: '手动标记', scene: '场景变化', scene_change: '场景变化', phash: '画面差异',
     diff: '画面差异', periodic: '定时留帧', max_gap: '定时留帧', interval: '定时留帧',
-    settle: '稳定后留帧', first: '首帧',
+    settle: '稳定后留帧', first: '首帧', import: '导入抽帧',
   };
   const PREFS_KEY = 'mrec.ui.prefs.v1';
   const DASHBOARD_HOTKEYS = { start: 'Ctrl+Alt+R', mark: 'Ctrl+Alt+K', pause: 'Ctrl+Alt+P', stop: 'Ctrl+Alt+S' };
@@ -101,6 +102,8 @@
     actionBusy: '',
     processBusyId: '',
     deleteBusyId: '',
+    importBusy: false,
+    update: { result: null, checking: false, dismissed: false },
     titleDraft: '',
     lastNotifiedStartId: null,
     lastMarkToastAt: 0,
@@ -1675,6 +1678,52 @@
     ['processing', 'AI 处理中'], ['done', '已完成'], ['failed', '处理失败'], ['interrupted', '已中断'],
   ];
 
+  async function refreshUpdateStatus() {
+    try {
+      const result = await apiGet('/api/update');
+      state.update.result = result && typeof result === 'object' ? result : null;
+      if (state.route.name === 'history') renderHistory();
+    } catch (_) { /* 更新提示失败不影响主界面 */ }
+  }
+
+  async function checkForUpdate() {
+    if (state.update.checking) return;
+    state.update.checking = true;
+    if (state.route.name === 'history') renderHistory();
+    try {
+      const result = await apiPost('/api/update/check', {});
+      state.update.result = result && typeof result === 'object' ? result : null;
+      if (result && result.ok) {
+        if (result.update_available) toast(`发现新版本 ${result.latest}。`, 'success', { duration: 4200 });
+        else toast('已是最新版本。', 'info');
+      } else {
+        toast((result && result.error) || '检查更新失败。', 'warn', { duration: 4200 });
+      }
+    } catch (error) {
+      toast(error && error.message ? error.message : '检查更新失败。', 'warn', { duration: 4200 });
+    } finally {
+      state.update.checking = false;
+      if (state.route.name === 'history') renderHistory();
+    }
+  }
+
+  function renderUpdateBanner() {
+    const result = state.update.result;
+    if (!result || !result.update_available || state.update.dismissed) return null;
+    return el('div', { class: 'update-banner card', role: 'status' },
+      el('span', { class: 'update-banner-icon' }, icon('sparkles')),
+      el('div', { class: 'update-banner-copy' },
+        el('strong', { text: `发现新版本 ${result.latest || ''}`.trim() }),
+        el('span', { text: `当前版本 ${result.current || '未知'}；只提示，不会自动下载或安装。` }),
+      ),
+      result.url ? el('a', { class: 'btn btn-primary btn-sm', href: result.url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), '打开发布页') : null,
+      el('button', {
+        class: 'icon-btn', type: 'button', attrs: { 'aria-label': '本次忽略更新提示', title: '本次忽略' },
+        on: { click: () => { state.update.dismissed = true; renderHistory(); } },
+      }, icon('x')),
+    );
+  }
+
   function renderHistory() {
     const root = $('#view-root');
     if (!root) return;
@@ -1687,6 +1736,8 @@
         el('p', { class: 'page-lede', text: '每一场记录都留在这里：原始截图、逐字稿、纪要，以及可随时打开的导出报告。' }),
       ),
       el('div', { class: 'head-actions' },
+        el('button', { class: 'btn btn-ghost', type: 'button', on: { click: () => openImportModal() } }, icon('download'), '导入视频'),
+        el('button', { class: 'btn btn-ghost', type: 'button', on: { click: () => checkForUpdate() } }, icon('refresh'), state.update.checking ? '检查中…' : '检查更新'),
         el('button', { class: 'btn btn-ghost', type: 'button', on: { click: () => { refreshSessions({ silent: false }); toast('正在刷新会话列表…', 'info', { duration: 1600 }); } } }, icon('refresh'), '刷新列表'),
         el('a', { class: 'btn btn-primary', href: '#/' }, icon('play'), '开始新录制'),
       ),
@@ -1727,7 +1778,7 @@
     }
     const stats = el('div', { class: 'toolbar-stats', id: 'history-stats', attrs: { 'aria-live': 'polite' } });
     const toolbar = el('div', { class: 'toolbar card', attrs: { role: 'search' } }, searchField, statusSelect, stats);
-    view.append(head, toolbar, el('div', { id: 'history-list' }));
+    appendChildren(view, [head, renderUpdateBanner(), toolbar, el('div', { id: 'history-list' })]);
     root.appendChild(view);
     renderHistoryList();
   }
@@ -1928,6 +1979,78 @@
     });
   }
 
+  function openImportModal() {
+    if (state.importBusy) return;
+    const pathInput = el('input', {
+      class: 'input', type: 'text', id: 'import-path', autocomplete: 'off', spellcheck: false,
+      placeholder: '例如 E:\\meetings\\2026-12-23-周会.mp4',
+      attrs: { 'aria-label': '视频文件路径' },
+    });
+    const titleInput = el('input', {
+      class: 'input', type: 'text', id: 'import-title', autocomplete: 'off',
+      placeholder: '留空则使用文件名', attrs: { 'aria-label': '会话标题' },
+    });
+    const intervalInput = el('input', {
+      class: 'input', type: 'number', id: 'import-interval', value: '60', min: '1', max: '3600',
+      attrs: { 'aria-label': '抽帧间隔（秒）' },
+    });
+    const maxInput = el('input', {
+      class: 'input', type: 'number', id: 'import-max', value: '30', min: '1', max: '500',
+      attrs: { 'aria-label': '最多抽帧数' },
+    });
+    const field = (label, node, hint) => el('div', { class: 'import-field' },
+      el('span', { class: 'field-label', text: label }),
+      node,
+      hint ? el('span', { class: 'field-hint', text: hint }) : null,
+    );
+    openConfirmModal({
+      kicker: 'IMPORT VIDEO',
+      title: '导入已有视频',
+      confirmLabel: '开始导入',
+      confirmIcon: 'download',
+      confirmTone: 'primary',
+      validate: () => {
+        if (!pathInput.value.trim()) {
+          toast('请先填写视频文件路径。', 'warn');
+          try { pathInput.focus(); } catch (_) { /* ignore */ }
+          return false;
+        }
+        return true;
+      },
+      body: [
+        el('p', { class: 'field-hint', text: '把本机已有的会议录像（MP4、MKV、MOV 等）导入为一场会话：按间隔抽帧、抽取混合音轨，然后走同一套 AI 处理与报告管线。' }),
+        field('视频文件路径（必填）', pathInput, '需为本机可读文件；浏览器无法直接上传大文件，因此按路径导入。'),
+        field('会话标题（可选）', titleInput),
+        el('div', { class: 'import-grid' },
+          field('抽帧间隔（秒）', intervalInput),
+          field('最多抽帧数', maxInput),
+        ),
+        el('div', { class: 'modal-warn' }, icon('info'), el('span', { text: '导入视频的音轨是混合音轨，无法区分说话人，逐字稿会标记为「未知说话人」。' })),
+      ],
+      onConfirm: async () => {
+        const path = pathInput.value.trim();
+        const interval = Math.max(1, Math.min(3600, Number(intervalInput.value) || 60));
+        const maxFrames = Math.max(1, Math.min(500, Number(maxInput.value) || 30));
+        state.importBusy = true;
+        try {
+          const result = await apiPost('/api/import', {
+            path,
+            title: titleInput.value.trim() || null,
+            frame_interval_s: interval,
+            max_frames: maxFrames,
+          });
+          toast('已开始导入视频，进度可在会话详情页查看。', 'success');
+          await refreshSessions({ silent: true });
+          if (result && result.session_id) navigate(`#/session/${encodeURIComponent(result.session_id)}`);
+        } catch (error) {
+          notifyErrorOnce(error && error.message ? error.message : '导入视频失败。');
+        } finally {
+          state.importBusy = false;
+        }
+      },
+    });
+  }
+
   // ------------------------------------------------------------------------
   // Modal & lightbox (focus management + keyboard support)
   // ------------------------------------------------------------------------
@@ -1973,6 +2096,7 @@
     const confirmButton = el('button', {
       class: `btn ${options.confirmTone === 'danger' || !options.confirmTone ? 'btn-danger-solid' : 'btn-primary'}`, type: 'button',
       on: { click: () => {
+        if (typeof options.validate === 'function' && options.validate() === false) return;
         const callback = state.modal.onConfirm;
         closeModal(false);
         if (typeof callback === 'function') callback();
@@ -2432,6 +2556,15 @@
     grid.appendChild(item('结束时间', meta.ended_at ? formatDateTime(meta.ended_at) : '尚未结束', meta.ended_at ? '' : (meta.status === 'recording' || meta.status === 'paused' ? '录制仍在进行' : '—')));
     grid.appendChild(item('时长', el('span', { class: 'mono', text: formatDuration(meta.duration_ms) }), '按录制墙钟时间'));
     grid.appendChild(item('截图', `${Number(meta.frames_count) || 0} 张`, `其中 ${Number(meta.marks_count) || 0} 个手动标记`));
+    if (meta.source === 'import') {
+      const imported = meta.import && typeof meta.import === 'object' ? meta.import : {};
+      const subParts = [];
+      if (imported.frame_interval_s) subParts.push(`每 ${imported.frame_interval_s} 秒抽帧`);
+      if (imported.has_audio === false) subParts.push('无音轨');
+      grid.appendChild(item('来源', '导入的视频', [String(meta.source_name || ''), subParts.join(' · ')].filter(Boolean).join(' · ')));
+    } else {
+      grid.appendChild(item('来源', '实时录制', '系统声 + 麦克风双轨'));
+    }
     const idWrap = el('span', { class: 'detail-id-wrap' },
       el('span', { class: 'mono detail-id', text: String(meta.id || '—') }),
       el('button', {
@@ -3788,6 +3921,7 @@
     const capture = cfg.capture && typeof cfg.capture === 'object' ? cfg.capture : {};
     const hotkeys = { ...DEFAULT_HOTKEYS, ...(cfg.hotkeys && typeof cfg.hotkeys === 'object' ? cfg.hotkeys : {}) };
     const processing = cfg.processing && typeof cfg.processing === 'object' ? cfg.processing : {};
+    const update = cfg.update && typeof cfg.update === 'object' ? cfg.update : {};
     const details = el('details', { class: 'capture-card card capture-details', id: 'capture-details', open: Boolean(state.configCaptureOpen) });
     details.addEventListener('toggle', () => { state.configCaptureOpen = details.open; });
     details.appendChild(el('summary', { class: 'capture-summary' },
@@ -3901,6 +4035,15 @@
       }),
     ));
 
+    body.appendChild(el('section', { class: 'settings-section' },
+      el('div', { class: 'settings-section-title', text: '更新提示' }),
+      configCheckbox({
+        id: `${p}-update_auto_check`, field: 'update_auto_check', checked: update.auto_check,
+        label: '启动时在后台检查新版本（update.auto_check）',
+        hint: '只访问 GitHub Releases 接口获取版本号，不上传任何会议数据；发现新版本只在历史页提示，不自动下载或安装。',
+      }),
+    ));
+
     const saveButton = el('button', {
       class: 'btn btn-primary', type: 'button', id: 'save-capture-btn',
       on: { click: () => saveCaptureConfig(details, saveButton) },
@@ -3945,7 +4088,8 @@
       hotkeys[action] = raw;
     }
     const autoStart = Boolean($('[data-field="auto_start"]', details) && $('[data-field="auto_start"]', details).checked);
-    return { capture, hotkeys, processing: { auto_start: autoStart } };
+    const updateAutoCheck = Boolean($('[data-field="update_auto_check"]', details) && $('[data-field="update_auto_check"]', details).checked);
+    return { capture, hotkeys, processing: { auto_start: autoStart }, update: { auto_check: updateAutoCheck } };
   }
 
   async function saveCaptureConfig(details, button) {
@@ -4143,6 +4287,7 @@
     renderConnection();
     tickClock();
     handleRoute();
+    refreshUpdateStatus();
     startPolling();
     refreshState({ silent: false, force: true });
   }

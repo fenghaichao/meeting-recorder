@@ -67,6 +67,8 @@ def test_config_rejects_bad_values(tmp_path):
         ConfigManager(tmp_path / "missing.yaml").update({"server": {"host": "0.0.0.0"}})
     with pytest.raises(ConfigError):
         ConfigManager(tmp_path / "missing.yaml").update({"server": {"port": 0}})
+    with pytest.raises(ConfigError):
+        ConfigManager(tmp_path / "missing.yaml").update({"update": {"repo": "not-a-repo"}})
     bad = dict(DEFAULT_CONFIG)
     bad["ai"] = dict(DEFAULT_CONFIG["ai"])
     bad["ai"]["llm"] = dict(DEFAULT_CONFIG["ai"]["llm"], protocol="unknown")
