@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from mrec.capture.audio_test import test_audio_device
+from mrec.capture.devices import DeviceError, list_audio_devices
 from mrec.capture.service import RecorderService, ServiceError
 from mrec.core import ConfigError, ConfigManager, EventBus, SessionNotFound, SessionStore
 
@@ -285,6 +287,41 @@ def create_app(
             return test_role_connection(role, role_cfg)
         except Exception as exc:  # 连接测试应返回结果而不是 500
             return {"ok": False, "message": f"连接测试失败：{exc}", "latency_ms": 0}
+
+    # ---------- 音频设备 ----------
+    @app.get("/api/audio/devices")
+    def api_audio_devices() -> dict[str, Any]:
+        try:
+            return list_audio_devices()
+        except DeviceError as exc:
+            return {
+                "speakers": [],
+                "microphones": [],
+                "default_speaker": None,
+                "default_microphone": None,
+                "error": str(exc),
+            }
+
+    @app.post("/api/audio/test")
+    def api_audio_test(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        track = str(payload.get("track") or "").strip().lower()
+        if track not in {"sys", "mic"}:
+            raise HTTPException(status_code=400, detail="track 只能是 sys（系统声）或 mic（麦克风）")
+        if service.active_session_id:
+            raise HTTPException(status_code=409, detail="录制进行中，请先停止录制再测试设备。")
+        device_name = str(payload.get("device") or "").strip()
+        try:
+            duration_ms = int(payload.get("duration_ms") or 900)
+        except (TypeError, ValueError):
+            duration_ms = 900
+        duration_ms = max(200, min(5000, duration_ms))
+        rate = int(config_manager.resolved["capture"].get("audio_rate") or 48000)
+        try:
+            return test_audio_device(track, device_name, duration_ms=duration_ms, rate=rate)
+        except DeviceError as exc:
+            return {"ok": False, "track": track, "device": device_name, "message": str(exc)}
+        except Exception as exc:  # 设备测试应返回结果而不是 500
+            return {"ok": False, "track": track, "device": device_name, "message": f"设备测试失败：{exc}"}
 
     # ---------- 静态控制台 ----------
     if static_root.is_dir():

@@ -3023,6 +3023,10 @@
     saving: {},
     results: {},
     captureResult: null,
+    devices: { loaded: false, loading: false, data: null, error: '' },
+    deviceTesting: {},
+    deviceResults: {},
+    deviceUi: {},
   };
 
   function configValue(value, fallback = '') {
@@ -3543,6 +3547,243 @@
     );
   }
 
+  const DEVICE_TRACKS = {
+    sys: {
+      field: 'speaker',
+      label: '系统声设备 speaker',
+      emptyLabel: '留空使用系统默认输出设备',
+      listKey: 'speakers',
+      defaultKey: 'default_speaker',
+      hint: '选择用于采集系统声音的输出设备（loopback）。留空则跟随 Windows 默认播放设备。',
+    },
+    mic: {
+      field: 'microphone',
+      label: '麦克风设备 microphone',
+      emptyLabel: '留空使用系统默认输入设备',
+      listKey: 'microphones',
+      defaultKey: 'default_microphone',
+      hint: '选择用于采集人声的输入设备。留空则跟随 Windows 默认录音设备。',
+    },
+  };
+
+  function deviceEntries(track) {
+    const meta = DEVICE_TRACKS[track];
+    const data = configUi.devices.data && typeof configUi.devices.data === 'object' ? configUi.devices.data : {};
+    const raw = Array.isArray(data[meta.listKey]) ? data[meta.listKey] : [];
+    const seen = new Set();
+    const items = [];
+    for (const entry of raw) {
+      const name = entry && entry.name ? String(entry.name) : '';
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      items.push({ name, channels: Number((entry && entry.channels) || 0) });
+    }
+    return items;
+  }
+
+  function fillDeviceSelect(track, select, currentValue) {
+    const meta = DEVICE_TRACKS[track];
+    const current = currentValue === undefined ? String(select.value || '') : String(currentValue || '');
+    const data = configUi.devices.data && typeof configUi.devices.data === 'object' ? configUi.devices.data : {};
+    const defaultName = data[meta.defaultKey] ? String(data[meta.defaultKey]) : '';
+    clear(select);
+    select.appendChild(el('option', { value: '', text: meta.emptyLabel }));
+    const names = new Set();
+    for (const item of deviceEntries(track)) {
+      let label = item.name;
+      if (item.channels) label += `（${item.channels} 声道）`;
+      if (item.name === defaultName) label += ' · 系统默认';
+      select.appendChild(el('option', { value: item.name, text: label }));
+      names.add(item.name);
+    }
+    if (current && !names.has(current)) {
+      select.appendChild(el('option', { value: current, text: `${current}（当前配置，设备列表中未找到）` }));
+    }
+    select.value = current;
+  }
+
+  function levelPercent(peakDb) {
+    const value = Number(peakDb);
+    if (!Number.isFinite(value)) return 0;
+    const ratio = (value + 60) / 60; // -60 dBFS → 0%，0 dBFS → 100%
+    return Math.max(0, Math.min(100, Math.round(ratio * 100)));
+  }
+
+  function renderDeviceTest(track, result) {
+    const ui = configUi.deviceUi[track];
+    if (!ui || !ui.result) return;
+    const node = ui.result;
+    const meter = ui.meter;
+    clear(node);
+    if (!result) {
+      node.classList.remove('is-visible');
+      node.removeAttribute('data-tone');
+      if (meter) { meter.hidden = true; clear(meter); }
+      return;
+    }
+    const tone = result.tone || 'pending';
+    node.classList.add('is-visible');
+    node.dataset.tone = tone;
+    if (tone === 'pending') {
+      node.appendChild(el('span', { class: 'spinner' }));
+      node.appendChild(el('span', { text: result.message || '请稍候…' }));
+      if (meter) { meter.hidden = true; clear(meter); }
+      return;
+    }
+    node.appendChild(icon(tone === 'success' ? 'check' : 'alert'));
+    const body = el('span', {});
+    if (result.strong) body.appendChild(el('span', { class: 'result-strong', text: result.strong }));
+    if (result.strong && result.message) body.appendChild(document.createTextNode(' '));
+    if (result.message) body.appendChild(document.createTextNode(String(result.message)));
+    node.appendChild(body);
+    if (meter) {
+      meter.hidden = false;
+      clear(meter);
+      meter.dataset.level = tone;
+      meter.appendChild(el('div', { class: 'device-meter-fill', style: { width: `${levelPercent(result.peak_db)}%` } }));
+    }
+  }
+
+  function renderDeviceStatus() {
+    const ui = configUi.deviceUi;
+    const node = ui && ui.status;
+    if (!node) return;
+    clear(node);
+    if (configUi.devices.loading) {
+      node.appendChild(el('span', { class: 'spinner' }));
+      node.appendChild(document.createTextNode('正在读取本机音频设备…'));
+      return;
+    }
+    if (configUi.devices.error) {
+      node.appendChild(icon('alert'));
+      node.appendChild(document.createTextNode(` 读取音频设备失败：${configUi.devices.error}`));
+      return;
+    }
+    node.appendChild(icon('info'));
+    node.appendChild(document.createTextNode(
+      ` 本机检测到 ${deviceEntries('sys').length} 个输出设备、${deviceEntries('mic').length} 个输入设备；`
+      + '「测试」会实际打开设备并测量 0.9 秒电平。',
+    ));
+  }
+
+  function renderDeviceRefreshState() {
+    const button = configUi.deviceUi && configUi.deviceUi.refresh;
+    if (!button) return;
+    clear(button);
+    if (configUi.devices.loading) {
+      button.disabled = true;
+      button.appendChild(el('span', { class: 'spinner' }));
+      button.appendChild(document.createTextNode('读取中'));
+      return;
+    }
+    button.disabled = false;
+    button.appendChild(icon('refresh'));
+    button.appendChild(document.createTextNode('刷新设备'));
+  }
+
+  function refreshDeviceSelects() {
+    for (const track of Object.keys(DEVICE_TRACKS)) {
+      const ui = configUi.deviceUi[track];
+      if (!ui || !ui.select) continue;
+      fillDeviceSelect(track, ui.select);
+    }
+    renderDeviceStatus();
+    renderDeviceRefreshState();
+  }
+
+  async function loadAudioDevices(force = false) {
+    if (configUi.devices.loading) return;
+    if (configUi.devices.loaded && !force) return;
+    configUi.devices.loading = true;
+    configUi.devices.error = '';
+    renderDeviceStatus();
+    renderDeviceRefreshState();
+    try {
+      const data = await apiGet('/api/audio/devices');
+      configUi.devices.data = data && typeof data === 'object' ? data : {};
+      configUi.devices.loaded = true;
+      configUi.devices.error = data && data.error ? String(data.error) : '';
+    } catch (error) {
+      configUi.devices.loaded = false;
+      configUi.devices.error = error && error.message ? error.message : '音频设备列表读取失败。';
+    } finally {
+      configUi.devices.loading = false;
+      refreshDeviceSelects();
+    }
+  }
+
+  async function runDeviceTest(track) {
+    const ui = configUi.deviceUi[track];
+    if (!ui || !ui.select) return;
+    if (configUi.deviceTesting[track]) return;
+    const device = String(ui.select.value || '');
+    configUi.deviceTesting[track] = true;
+    if (ui.button) {
+      ui.button.disabled = true;
+      clear(ui.button);
+      ui.button.appendChild(el('span', { class: 'spinner' }));
+      ui.button.appendChild(document.createTextNode('测试中'));
+    }
+    renderDeviceTest(track, { tone: 'pending', message: '正在打开设备并测量 0.9 秒电平…' });
+    try {
+      const result = await apiPost('/api/audio/test', { track, device });
+      const tone = result && result.ok ? 'success' : 'error';
+      const payload = {
+        ...(result && typeof result === 'object' ? result : {}),
+        tone,
+        strong: result && result.ok
+          ? (result.has_signal ? '测试通过' : '设备可用')
+          : '测试未通过',
+      };
+      configUi.deviceResults[track] = payload;
+      renderDeviceTest(track, payload);
+    } catch (error) {
+      const message = error && error.message ? error.message : '设备测试失败。';
+      const payload = { tone: 'error', strong: '测试失败', message };
+      configUi.deviceResults[track] = payload;
+      renderDeviceTest(track, payload);
+    } finally {
+      configUi.deviceTesting[track] = false;
+      if (ui.button) {
+        ui.button.disabled = false;
+        clear(ui.button);
+        ui.button.appendChild(icon('play'));
+        ui.button.appendChild(document.createTextNode('测试'));
+      }
+    }
+  }
+
+  function buildDeviceField(track, options) {
+    const meta = DEVICE_TRACKS[track];
+    const { id, value } = options;
+    const select = el('select', {
+      class: 'select', id, dataset: { field: meta.field },
+      attrs: { 'aria-describedby': `${id}-hint` },
+      on: { change: () => clearInvalidOnInput({ target: select }) },
+    });
+    const button = el('button', {
+      class: 'btn btn-ghost btn-sm', type: 'button',
+      dataset: { action: 'test-audio-device', track },
+      on: { click: () => runDeviceTest(track) },
+    }, icon('play'), '测试');
+    const meter = el('div', { class: 'device-meter', attrs: { 'aria-hidden': 'true' } });
+    meter.hidden = true;
+    const result = el('div', {
+      class: 'role-result device-test-result', attrs: { role: 'status', 'aria-live': 'polite' },
+    });
+    configUi.deviceUi[track] = { select, button, meter, result };
+    fillDeviceSelect(track, select, value);
+    const stored = configUi.deviceResults[track];
+    if (stored) renderDeviceTest(track, stored);
+    return el('div', { class: 'field span-2 device-field' },
+      el('label', { for: id, text: meta.label }),
+      el('div', { class: 'device-row' }, select, button),
+      el('p', { class: 'field-hint', id: `${id}-hint`, text: meta.hint }),
+      meter,
+      result,
+    );
+  }
+
   function buildCaptureCard(cfg) {
     const capture = cfg.capture && typeof cfg.capture === 'object' ? cfg.capture : {};
     const hotkeys = { ...DEFAULT_HOTKEYS, ...(cfg.hotkeys && typeof cfg.hotkeys === 'object' ? cfg.hotkeys : {}) };
@@ -3619,19 +3860,22 @@
         id: `${p}-keep_wav`, field: 'keep_wav', checked: capture.keep_wav, label: '保留 WAV 原始音频（keep_wav）',
         hint: '开启后会同时保留 WAV 文件，占用更多磁盘空间。', spanClass: 'span-2',
       }),
-      configField({
-        id: `${p}-speaker`, label: '系统声设备 speaker', spanClass: 'span-2',
-        control: configInput({ id: `${p}-speaker`, field: 'speaker', value: capture.speaker, placeholder: '留空使用系统默认输出设备' }),
-        hint: '填写本机音频设备名称或标识；不确定时请留空。',
-      }),
-      configField({
-        id: `${p}-microphone`, label: '麦克风设备 microphone', spanClass: 'span-2',
-        control: configInput({ id: `${p}-microphone`, field: 'microphone', value: capture.microphone, placeholder: '留空使用系统默认输入设备' }),
-        hint: '填写本机麦克风设备名称或标识；不确定时请留空。',
-      }),
+      buildDeviceField('sys', { id: `${p}-speaker`, value: capture.speaker }),
+      buildDeviceField('mic', { id: `${p}-microphone`, value: capture.microphone }),
     );
+    const deviceRefresh = el('button', {
+      class: 'btn btn-ghost btn-sm', type: 'button', id: 'refresh-audio-devices',
+      on: { click: () => loadAudioDevices(true) },
+    }, icon('refresh'), '刷新设备');
+    const deviceStatus = el('p', { class: 'settings-section-hint', id: 'audio-device-status' });
+    configUi.deviceUi.refresh = deviceRefresh;
+    configUi.deviceUi.status = deviceStatus;
     body.appendChild(el('section', { class: 'settings-section' },
-      el('div', { class: 'settings-section-title', text: '音频与设备' }),
+      el('div', { class: 'settings-section-head' },
+        el('div', { class: 'settings-section-title', text: '音频与设备' }),
+        deviceRefresh,
+      ),
+      deviceStatus,
       audioGrid,
     ));
 
@@ -3669,6 +3913,8 @@
     if (configUi.captureResult) fillResultInto(resultBox, configUi.captureResult);
     body.appendChild(el('div', { class: 'capture-actions' }, saveButton, resultBox));
     details.appendChild(body);
+    renderDeviceStatus();
+    renderDeviceRefreshState();
     return details;
   }
 
@@ -3807,6 +4053,7 @@
     page.appendChild(buildCaptureCard(cfg));
     page.appendChild(buildServerCard(cfg));
     root.appendChild(page);
+    loadAudioDevices();
   }
 
   async function loadConfig() {

@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from mrec.capture.devices import DeviceError
 from mrec.capture.service import RecorderService
 from mrec.core import ConfigManager, EventBus, SessionStore
 from mrec.server import create_app
@@ -285,3 +286,83 @@ def test_request_validation_errors_are_chinese(app_env):
     assert result.status_code == 422
     assert isinstance(result.json()["detail"], str)
     assert "title" in result.json()["detail"]
+
+
+def test_audio_devices_route(app_env, monkeypatch):
+    client, *_ = app_env
+    monkeypatch.setattr(
+        "mrec.server.list_audio_devices",
+        lambda: {
+            "speakers": [{"name": "Speakers", "id": "spk-1", "channels": 2}],
+            "microphones": [{"name": "Mic", "id": "mic-1", "channels": 1}],
+            "default_speaker": "Speakers",
+            "default_microphone": "Mic",
+        },
+    )
+    body = client.get("/api/audio/devices").json()
+    assert body["speakers"][0]["name"] == "Speakers"
+    assert body["speakers"][0]["id"] == "spk-1"
+    assert body["default_microphone"] == "Mic"
+
+
+def test_audio_devices_route_reports_error(app_env, monkeypatch):
+    client, *_ = app_env
+
+    def boom():
+        raise DeviceError("无法加载 soundcard 音频库。")
+
+    monkeypatch.setattr("mrec.server.list_audio_devices", boom)
+    body = client.get("/api/audio/devices").json()
+    assert body["speakers"] == []
+    assert "soundcard" in body["error"]
+
+
+def test_audio_test_route(app_env, monkeypatch):
+    client, *_ = app_env
+    seen = {}
+
+    def fake_test(track, device, duration_ms=900, rate=48000):
+        seen.update(track=track, device=device, duration_ms=duration_ms, rate=rate)
+        return {
+            "ok": True,
+            "track": track,
+            "device": device,
+            "peak_db": -12.0,
+            "message": "设备可用",
+        }
+
+    monkeypatch.setattr("mrec.server.test_audio_device", fake_test)
+    result = client.post("/api/audio/test", json={"track": "sys", "device": "Speakers"})
+    assert result.status_code == 200
+    body = result.json()
+    assert body["ok"] is True
+    assert body["peak_db"] == -12.0
+    assert seen["track"] == "sys"
+    assert seen["device"] == "Speakers"
+    assert seen["rate"] == 48000
+    assert client.post("/api/audio/test", json={"track": "speaker"}).status_code == 400
+
+
+def test_audio_test_route_reports_failure(app_env, monkeypatch):
+    client, *_ = app_env
+
+    def boom(track, device, duration_ms=900, rate=48000):
+        raise DeviceError("无法打开麦克风「X」。")
+
+    monkeypatch.setattr("mrec.server.test_audio_device", boom)
+    body = client.post("/api/audio/test", json={"track": "mic", "device": "X"}).json()
+    assert body["ok"] is False
+    assert "无法打开麦克风" in body["message"]
+
+
+def test_audio_test_route_blocks_while_recording(app_env, monkeypatch):
+    client, service, *_ = app_env
+    monkeypatch.setattr(
+        "mrec.server.test_audio_device",
+        lambda *args, **kwargs: {"ok": True, "message": "ok"},
+    )
+    client.post("/api/record/start", json={"title": "进行中的会议"})
+    result = client.post("/api/audio/test", json={"track": "mic"})
+    assert result.status_code == 409
+    assert "录制进行中" in result.json()["detail"]
+    client.post("/api/record/stop")
