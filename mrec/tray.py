@@ -1,0 +1,425 @@
+"""Windows 系统托盘：常驻后台，双击打开控制台，右键打开或退出。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import time
+import webbrowser
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.request import urlopen
+
+IS_WINDOWS = sys.platform == "win32"
+
+WM_TRAY = 0x8001
+WM_CLOSE = 0x0010
+WM_DESTROY = 0x0002
+WM_NULL = 0x0000
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
+
+ID_OPEN = 1
+ID_EXIT = 2
+TRAY_UID = 1
+TRAY_TIP = "mrec 会议记录器 · 双击打开控制台"
+
+
+def icon_path() -> Path:
+    return Path(__file__).resolve().parent / "assets" / "mrec.ico"
+
+
+def open_browser(url: str) -> None:
+    webbrowser.open(url, new=2)
+
+
+def is_mrec_running(url: str, *, timeout: float = 0.6) -> bool:
+    """通过本地健康接口判断同一个 mrec 是否已经在常驻运行。"""
+    try:
+        with urlopen(f"{url}/api/state", timeout=timeout) as response:
+            data = json.load(response)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and {"status", "elapsed_ms"} <= data.keys()
+
+
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _LRESULT = ctypes.c_ssize_t
+    _WNDPROC = ctypes.WINFUNCTYPE(
+        _LRESULT,
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    )
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", _WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", _GUID),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    _user32.DefWindowProcW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    _user32.DefWindowProcW.restype = _LRESULT
+    _user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HANDLE
+    _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadIconW.restype = wintypes.HICON
+    _user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadCursorW.restype = wintypes.HANDLE
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = wintypes.ATOM
+    _user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    _user32.UnregisterClassW.restype = wintypes.BOOL
+    _user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        ctypes.c_void_p,
+    ]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+    _user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    _user32.GetMessageW.restype = ctypes.c_int
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.TranslateMessage.restype = wintypes.BOOL
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.DispatchMessageW.restype = _LRESULT
+    _user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    _user32.PostQuitMessage.restype = None
+    _user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.CreatePopupMenu.argtypes = []
+    _user32.CreatePopupMenu.restype = wintypes.HMENU
+    _user32.AppendMenuW.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_size_t,
+        wintypes.LPCWSTR,
+    ]
+    _user32.AppendMenuW.restype = wintypes.BOOL
+    _user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    _user32.TrackPopupMenu.restype = ctypes.c_size_t
+    _user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _user32.DestroyMenu.restype = wintypes.BOOL
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.DestroyIcon.argtypes = [wintypes.HICON]
+    _user32.DestroyIcon.restype = wintypes.BOOL
+    _user32.MessageBoxW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+    ]
+    _user32.MessageBoxW.restype = ctypes.c_int
+    _shell32.Shell_NotifyIconW.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(_NOTIFYICONDATAW),
+    ]
+    _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+def show_error_dialog(message: str) -> None:
+    if IS_WINDOWS:
+        _user32.MessageBoxW(None, message, "mrec", 0x00000010)
+
+
+class TrayApplication:
+    """隐藏消息窗口 + 系统托盘图标；退出时回调 on_exit。"""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        on_exit: Callable[[], None] | None = None,
+        browser_open: Callable[[str], Any] | None = None,
+        icon_file: str | Path | None = None,
+    ) -> None:
+        self.url = url
+        self._on_exit = on_exit
+        self._browser_open = browser_open or open_browser
+        self._icon_file = Path(icon_file) if icon_file is not None else icon_path()
+        self._exit_requested = False
+        self._menu_open = False
+        self._hwnd: Any = None
+        self._hinstance: Any = None
+        self._class_name = ""
+        self._icon: Any = None
+        self._owns_icon = False
+        self._nid: Any = None
+        self._icon_added = False
+        self._wndproc: Any = None
+
+    def activate(self) -> None:
+        """打开浏览器里的 mrec 控制台。"""
+        self._browser_open(self.url)
+
+    def request_exit(self) -> None:
+        """退出托盘并通知宿主停止本地服务（可重复调用）。"""
+        if self._exit_requested:
+            return
+        self._exit_requested = True
+        if self._hwnd:
+            _user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+        if self._on_exit is not None:
+            self._on_exit()
+
+    def _run_menu_command(self, command: int) -> None:
+        if command == ID_OPEN:
+            self.activate()
+        elif command == ID_EXIT:
+            self.request_exit()
+
+    def _load_icon(self) -> Any:
+        if self._icon_file.is_file():
+            width = _user32.GetSystemMetrics(49)  # SM_CXSMICON
+            height = _user32.GetSystemMetrics(50)  # SM_CYSMICON
+            handle = _user32.LoadImageW(
+                None,
+                str(self._icon_file),
+                1,  # IMAGE_ICON
+                width,
+                height,
+                0x00000010,  # LR_LOADFROMFILE
+            )
+            if handle:
+                self._owns_icon = True
+                return handle
+        return _user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+
+    def _remove_icon(self) -> None:
+        if self._icon_added and self._nid is not None:
+            _shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid))  # NIM_DELETE
+            self._icon_added = False
+
+    def _show_menu(self, hwnd: Any) -> None:
+        if self._menu_open:
+            return
+        self._menu_open = True
+        menu = _user32.CreatePopupMenu()
+        try:
+            if not menu:
+                return
+            _user32.AppendMenuW(menu, 0x0000, ID_OPEN, "打开 mrec 控制台")
+            _user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
+            _user32.AppendMenuW(menu, 0x0000, ID_EXIT, "退出 mrec")
+            point = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(point))
+            _user32.SetForegroundWindow(hwnd)
+            command = _user32.TrackPopupMenu(
+                menu,
+                0x0002 | 0x0100 | 0x0080,  # TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                None,
+            )
+            _user32.PostMessageW(hwnd, WM_NULL, 0, 0)
+            if command:
+                self._run_menu_command(int(command))
+        finally:
+            _user32.DestroyMenu(menu)
+            self._menu_open = False
+
+    def _wnd_proc(self, hwnd: Any, msg: int, wparam: Any, lparam: Any) -> int:
+        try:
+            if msg == WM_TRAY:
+                event = int(lparam) & 0xFFFF
+                if event == WM_LBUTTONDBLCLK:
+                    self.activate()
+                elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._show_menu(hwnd)
+                return 0
+            if msg == WM_CLOSE:
+                self._remove_icon()
+                _user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                _user32.PostQuitMessage(0)
+                return 0
+            return int(_user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+        except Exception:
+            return 0
+
+    def run(self) -> None:
+        if not IS_WINDOWS:
+            raise RuntimeError("mrec 托盘模式仅支持 Windows")
+        self._hinstance = _kernel32.GetModuleHandleW(None)
+        self._wndproc = _WNDPROC(self._wnd_proc)
+        self._class_name = f"mrecTrayWindow_{os.getpid()}"
+        icon = self._load_icon()
+        cursor = _user32.LoadCursorW(None, ctypes.c_void_p(32512))
+        window_class = _WNDCLASSEXW()
+        window_class.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        window_class.lpfnWndProc = self._wndproc
+        window_class.hInstance = self._hinstance
+        window_class.hIcon = icon
+        window_class.hCursor = cursor
+        window_class.lpszClassName = self._class_name
+        window_class.hIconSm = icon
+        atom = _user32.RegisterClassExW(ctypes.byref(window_class))
+        if not atom:
+            error = ctypes.get_last_error()
+            if self._owns_icon and icon:
+                _user32.DestroyIcon(icon)
+            raise OSError(f"注册托盘窗口类失败（Win32 错误 {error}）")
+        hwnd = _user32.CreateWindowExW(
+            0,
+            self._class_name,
+            "mrecTrayWindow",
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            self._hinstance,
+            None,
+        )
+        if not hwnd:
+            error = ctypes.get_last_error()
+            _user32.UnregisterClassW(self._class_name, self._hinstance)
+            if self._owns_icon and icon:
+                _user32.DestroyIcon(icon)
+            raise OSError(f"创建托盘窗口失败（Win32 错误 {error}）")
+        self._hwnd = hwnd
+        self._icon = icon
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = TRAY_UID
+        nid.uFlags = 0x1 | 0x2 | 0x4  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = icon
+        nid.szTip = TRAY_TIP
+        self._nid = nid
+        for attempt in range(6):
+            if _shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):  # NIM_ADD
+                self._icon_added = True
+                break
+            if attempt < 5:
+                time.sleep(0.2)
+        if not self._icon_added:
+            error = ctypes.get_last_error()
+            self._cleanup()
+            raise OSError(f"添加系统托盘图标失败（Win32 错误 {error}）")
+        try:
+            message = wintypes.MSG()
+            while True:
+                result = _user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if result == 0:
+                    break
+                if result == -1:
+                    error = ctypes.get_last_error()
+                    raise OSError(f"读取托盘消息失败（Win32 错误 {error}）")
+                _user32.TranslateMessage(ctypes.byref(message))
+                _user32.DispatchMessageW(ctypes.byref(message))
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        self._remove_icon()
+        hwnd = self._hwnd
+        self._hwnd = None
+        if hwnd:
+            _user32.DestroyWindow(hwnd)
+        if self._class_name and self._hinstance:
+            _user32.UnregisterClassW(self._class_name, self._hinstance)
+        if self._owns_icon and self._icon:
+            _user32.DestroyIcon(self._icon)
+        self._icon = None
+        self._nid = None

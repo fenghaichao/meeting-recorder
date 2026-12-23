@@ -1,7 +1,7 @@
-' Start mrec in the background without a console window.
+' Start mrec in the Windows system tray without a console window.
 Option Explicit
 
-Dim shell, fso, root, pythonExe, command, arg
+Dim shell, fso, root, pythonExe, command, arg, hasTray
 Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 
@@ -14,9 +14,12 @@ If Not fso.FileExists(pythonExe) Then
 End If
 
 command = """" & pythonExe & """ -m mrec"
+hasTray = False
 For Each arg In WScript.Arguments
+  If LCase(arg) = "--tray" Then hasTray = True
   command = command & " " & arg
 Next
+If Not hasTray Then command = command & " --tray"
 
 shell.CurrentDirectory = root
 shell.Run command, 0, False

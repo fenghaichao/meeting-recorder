@@ -43,7 +43,7 @@ mrec = "mrec.__main__:main"
 include = ["mrec*"]
 
 [tool.setuptools.package-data]
-mrec = ["web/static/*"]
+mrec = ["web/static/*", "assets/*.ico"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
