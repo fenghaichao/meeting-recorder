@@ -1,0 +1,53 @@
+# mrec 配置样例
+#
+# 使用方式：复制为 config.yaml 后按需修改。config.yaml 不提交到 Git。
+# 当前为设计阶段字段草案；AI 服务的端点与模型名在 P2 开工前按官方文档核实。
+
+capture:
+  probe_interval_ms: 1000        # 关键帧判定轮询间隔
+  probe_width: 480               # 判定用缩略图宽度
+  scene_threshold: 0.15          # 像素差比例阈值
+  phash_threshold: 5             # 感知哈希汉明距离阈值
+  max_gap_s: 60                  # 兜底强制留帧的最长间隔
+  settle_ms: 800                 # 命中后的画面稳定等待
+  frame_format: jpeg             # jpeg | png
+  jpeg_quality: 92
+  audio_rate: 48000              # 系统声与麦克风采样率
+  keep_wav: false                # 转 FLAC 后是否保留原始 WAV
+
+hotkeys:
+  start: ctrl+alt+r
+  mark: ctrl+alt+k
+  pause: ctrl+alt+p
+  stop: ctrl+alt+s
+
+ai:
+  # 四个角色可独立配置服务商、端点、模型和密钥。
+  # api_key 建议使用环境变量占位符；不要把真实密钥提交到仓库。
+  asr:
+    provider: deepseek           # 推荐默认值；备选 minimax / local-whisper
+    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    api_key: ${DEEPSEEK_API_KEY}
+    model: ""                    # TODO(P2): 按官方文档核实后填写
+    chunk_minutes: 8
+    concurrency: 4
+  ocr:
+    provider: deepseek           # 推荐默认值
+    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    api_key: ${DEEPSEEK_API_KEY}
+    model: ""                    # TODO(P2): 按官方文档核实后填写
+  vision:
+    provider: minimax            # 推荐默认值
+    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    api_key: ${MINIMAX_API_KEY}
+    model: ""                    # TODO(P2): 按官方文档核实后填写
+    only_for: chart              # 仅对非纯文字帧调用 VLM
+  llm:
+    provider: minimax            # 推荐默认值
+    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    api_key: ${MINIMAX_API_KEY}
+    model: ""                    # TODO(P2): 按官方文档核实后填写
+
+server:
+  host: 127.0.0.1
+  port: 8765

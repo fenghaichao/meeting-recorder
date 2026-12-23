@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# 开发与测试工具
+pytest>=8.0
+ruff>=0.6

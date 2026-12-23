@@ -1,0 +1,37 @@
+# Local configuration and secrets
+config.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime data and logs
+data/*
+!data/.gitkeep
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Packaging / build
+build/
+dist/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
