@@ -48,8 +48,8 @@ winget install --id Gyan.FFmpeg -e
 ### 安装与启动
 
 ```powershell
-git clone https://github.com/boco-cores/mrec.git
-cd mrec
+git clone https://github.com/fenghaichao/meeting-recorder.git
+cd meeting-recorder
 
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
