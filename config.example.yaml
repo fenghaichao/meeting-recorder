@@ -1,53 +1,76 @@
 # mrec 配置样例
 #
-# 使用方式：复制为 config.yaml 后按需修改。config.yaml 不提交到 Git。
-# 当前为设计阶段字段草案；AI 服务的端点与模型名在 P2 开工前按官方文档核实。
+# 使用方式：复制为 config.yaml 后按需修改；config.yaml 不提交到 Git。
+# api_key 建议使用环境变量占位符；不要把真实密钥提交到仓库。
+# 修改配置后重启 mrec；采集参数对新会话生效，AI 配置保存后对后续调用生效。
 
 capture:
-  probe_interval_ms: 1000        # 关键帧判定轮询间隔
-  probe_width: 480               # 判定用缩略图宽度
-  scene_threshold: 0.15          # 像素差比例阈值
+  probe_interval_ms: 1000        # 关键帧判定轮询间隔（毫秒）
+  probe_width: 480               # 判定用缩略图宽度（像素）
+  scene_threshold: 0.15          # 像素差比例阈值：超过即认为画面变化
   phash_threshold: 5             # 感知哈希汉明距离阈值
-  max_gap_s: 60                  # 兜底强制留帧的最长间隔
-  settle_ms: 800                 # 命中后的画面稳定等待
+  max_gap_s: 60                  # 兜底强制留帧的最长间隔（秒）
+  settle_ms: 800                 # 命中后的画面稳定等待（毫秒）；手动标记不等待
   frame_format: jpeg             # jpeg | png
   jpeg_quality: 92
-  audio_rate: 48000              # 系统声与麦克风采样率
-  keep_wav: false                # 转 FLAC 后是否保留原始 WAV
+  audio_rate: 48000              # 系统声与麦克风采样率（Hz）
+  keep_wav: false                # 会后成功生成报告后是否保留原始 WAV
+  speaker: ""                    # 系统声回环设备名；留空自动选择
+  microphone: ""                 # 麦克风设备名；留空自动选择
 
 hotkeys:
+  # 修改后保存配置即可重新注册；若组合被占用，控制台会提示，仍可用页面按钮。
   start: ctrl+alt+r
   mark: ctrl+alt+k
   pause: ctrl+alt+p
   stop: ctrl+alt+s
 
 ai:
-  # 四个角色可独立配置服务商、端点、模型和密钥。
-  # api_key 建议使用环境变量占位符；不要把真实密钥提交到仓库。
+  # 四个角色可独立配置服务商、协议、端点、模型和密钥。
+  # 截至 2026-12 核实：DeepSeek 官方未发现公开独立 ASR 接口；
+  # MiniMax ASR 使用专用 /speech_to_text 协议，不是 OpenAI /audio/transcriptions。
   asr:
-    provider: deepseek           # 推荐默认值；备选 minimax / local-whisper
-    base_url: ""                 # TODO(P2): 按官方文档核实后填写
-    api_key: ${DEEPSEEK_API_KEY}
-    model: ""                    # TODO(P2): 按官方文档核实后填写
-    chunk_minutes: 8
+    provider: minimax_cn
+    protocol: minimax_asr        # openai | minimax_asr | minimax_speech_to_text
+    base_url: https://api.minimax.cn/v1
+    api_key: ${MINIMAX_API_KEY}
+    model: asr-1.0
+    chunk_minutes: 8             # 长录音切块长度（分钟）
     concurrency: 4
+    language: zh                 # 留空自动识别
+    timeout_s: 180
+    max_retries: 3
   ocr:
-    provider: deepseek           # 推荐默认值
-    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    provider: deepseek
+    protocol: openai             # 通用多模态图文接口，不承诺专用 OCR 版面 schema
+    base_url: https://api.deepseek.com
     api_key: ${DEEPSEEK_API_KEY}
-    model: ""                    # TODO(P2): 按官方文档核实后填写
+    model: deepseek-flash
+    timeout_s: 90
+    max_retries: 3
   vision:
-    provider: minimax            # 推荐默认值
-    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    provider: minimax_cn
+    protocol: openai
+    base_url: https://api.minimax.cn/v1
     api_key: ${MINIMAX_API_KEY}
-    model: ""                    # TODO(P2): 按官方文档核实后填写
-    only_for: chart              # 仅对非纯文字帧调用 VLM
+    model: MiniMax-M3.1-Flash
+    only_for: chart              # chart | all | none
+    timeout_s: 90
+    max_retries: 3
   llm:
-    provider: minimax            # 推荐默认值
-    base_url: ""                 # TODO(P2): 按官方文档核实后填写
+    provider: minimax_cn
+    protocol: openai
+    base_url: https://api.minimax.cn/v1
     api_key: ${MINIMAX_API_KEY}
-    model: ""                    # TODO(P2): 按官方文档核实后填写
+    model: MiniMax-M3.1-Flash
+    temperature: 0.2
+    timeout_s: 240
+    max_retries: 3
 
 server:
-  host: 127.0.0.1
+  host: 127.0.0.1                # 只允许本机回环地址
   port: 8765
+  data_dir: data                 # 相对路径相对于配置文件所在目录
+
+processing:
+  auto_start: false              # 停止录制后是否自动开始会后处理

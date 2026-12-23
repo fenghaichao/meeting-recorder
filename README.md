@@ -1,114 +1,217 @@
-# mrec · 会议记录器
+# mrec · 本地优先的会议记录器
 
-> 把会议里的声音、屏幕和你的标记，放回同一条时间轴。
+<p align="center">
+  <strong>录下声音与屏幕变化，把一场会议整理成可搜索、可离线打开的图文纪要。</strong><br>
+  Windows 桌面端 · 双轨音频 · 关键帧抓屏 · 全局快捷键 · 可替换的 AI 角色 · 本地数据
+</p>
 
-一个面向 Windows 的本地会议记录软件：开会时一键开始，录制系统声音与麦克风双轨音频，自动抓取全屏关键帧并支持全局快捷键手动截图；会议结束后，调用你自己配置的 AI 服务，生成逐字稿、智能纪要和「截图按时间轴交织」的 HTML 报告。
+> **项目状态：v0.1.0（Alpha）**。P0–P2 的功能已实现，并通过合成素材 / 模拟服务测试；P3 已交付单文件报告与启动脚本，导入已有视频、托盘图标等扩展见[路线图](#路线图)。真实云端 AI 调用需要你自己的 API Key 与一次手动验证，仓库不包含任何密钥或真实会议数据。
 
-> **当前状态：设计与脚手架阶段。** 仓库目前只有项目基础文件与待审核的实施计划，还没有可运行的录制功能。功能实现将在计划审核确认后开始。
+## 为什么是 mrec
 
-## 为什么不是普通录屏或会议机器人
+大多数会议工具只留下一个录像文件或一段没有上下文的转写。mrec 把会议拆成三种可追溯的事实：
 
-- **不绑定会议软件**：直接采集 Windows 系统输出与麦克风，不依赖腾讯会议等平台的机器人入会或导出接口。
-- **本地优先**：无数据库、无账号体系、无云端存储；会议产物全部落在本机 `data/sessions/`。
-- **图文同轴**：截图不是单独堆放，而是插入到对应时刻的逐字稿段落之间，手动标记的截图会高亮并进入纪要索引。
-- **录制与 AI 解耦**：录制阶段不调用模型；会后统一处理，网络或模型服务异常不影响原始素材，并支持断点续跑。
+- **声音**：系统声与麦克风分轨采集，保留暂停/恢复后的连续时间轴。
+- **画面**：检测全屏共享中的场景变化，只保留发生变化的关键帧，而不是录一整段视频。
+- **纪要**：会后异步调用可配置的 ASR、OCR、视觉理解与 LLM，生成带时间戳、截图与说话人轨标记的报告。
 
-## 规划中的核心能力
+录制与 AI 处理解耦：录制时不需要联网，AI 失败也不会破坏原始素材；重新处理会命中缓存，只补失败的部分。
 
-- 双轨录音：系统声轨（WASAPI loopback）+ 麦克风轨，分别转写后可区分「我」与「他方」。
-- 全屏关键帧：场景差、感知哈希（pHash）、最长留帧间隔三路判定，稳定后落盘。
-- 全局快捷键：开始、手动截图、暂停/恢复、停止；浏览器关闭后录制仍在后端继续。
-- 手动标记：按键即抓当前画面，跳过稳定期，记录到时间轴并高亮。
-- 会后 AI 管线：按静音点切分长音频，并发 ASR；截图先 OCR，再按需走视觉理解；最后由 LLM 生成纪要。
-- HTML 报告：时间轴逐字稿 + 智能纪要双栏展示，支持搜索、截图放大、逐字稿折叠和导出 Markdown。
-- 可配置模型：ASR / OCR / VLM / LLM 四个角色分别选择服务商、端点、模型与密钥。
+## 功能
 
-## 当前进度
+| 模块 | 已实现能力 |
+| --- | --- |
+| 采集 | WASAPI 系统声回环 + 麦克风双轨；48 kHz WAV；全局快捷键开始/暂停/恢复/标记/停止；主显示器全屏抓屏 |
+| 关键帧 | 场景差异 + 感知哈希去重；画面稳定后再抓帧；手动标记兜底；事件与关键帧 JSONL 落盘 |
+| 会话 | 单一写入者的状态机；原子写；异常退出后启动恢复（`interrupted`）；历史列表、重命名标题、删除、处理 |
+| AI 管线 | 四角色独立配置（ASR / OCR / Vision / LLM）；MiniMax 原生 ASR 与 OpenAI 兼容 Chat Completions；429/5xx/超时重试；断点缓存；原始素材保护 |
+| 报告 | 离线双栏 `report.html`（搜索、时间轴、关键帧索引、截图放大、折叠）；`export.html` 单文件内嵌图片；Markdown / Word / PDF 导出 |
+| 控制台 | 离线原生 HTML/CSS/JS；主控台、历史与报告预览、AI 配置页、连接测试、密钥脱敏、SSE 实时状态 |
+| 隐私 | 仅监听 `127.0.0.1`；无遥测；密钥可用环境变量占位；`config.yaml` 与 `data/` 不入库 |
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| 方案 | 需求梳理与 v3 方案讨论 | 已完成 |
-| 脚手架 | README、许可证、配置样例、包目录、实施计划 | 已完成 |
-| 审核 | 等待维护者审核实施计划与待定项 | **进行中** |
-| P0 | 后端骨架 + 双轨录音 + 全屏抓取 + 快捷键 + 时间轴落盘 | 未开始 |
-| P1 | 关键帧判定 + SSE 实时帧流 + 会话列表 + 崩溃恢复 | 未开始 |
-| P2 | 配置页 + AI 管线 + HTML 报告 | 未开始 |
-| P3 | 单文件导出、多人说话人区分、导入已有视频、托盘图标 | 未开始 |
+## 快速开始
 
-完整范围、验收标准和待确认项见 **[实施计划](docs/PLAN.md)**。
+### 环境要求
 
-## 技术基线（建议，待审核）
+- **Windows 10/11**（采集依赖 Windows WASAPI；其他系统仅可运行部分单元测试）
+- **Python 3.11+**（推荐 3.12）
+- **FFmpeg / ffprobe** 在 `PATH` 中（会后转码、静音检测与切片、音视频处理）
+- 可用的麦克风与扬声器；要抓取会议画面时，请保持共享窗口可见（最小化窗口无法抓取内容）
 
-| 项 | 选择 |
-|---|---|
-| 运行环境 | Windows 10/11，Python 3.12+ |
-| 媒体处理 | FFmpeg（转码、静音检测、切片） |
-| 后端 | FastAPI + uvicorn，仅监听 `127.0.0.1:8765` |
-| 前端 | 原生 HTML / CSS / JavaScript，无构建步骤 |
-| 系统采集 | `soundcard`（WASAPI loopback）、Pillow 抓屏、Win32 `RegisterHotKey` |
-| 存储 | 本地目录 + JSONL + 原子替换写入的 JSON，无数据库 |
-| AI | 可配置的云端 ASR / OCR / VLM / LLM；本地 Whisper 仅作 ASR 兜底 |
+安装 FFmpeg（任选其一）：
 
-具体依赖见 [requirements.txt](requirements.txt)，配置字段见 [config.example.yaml](config.example.yaml)。
-
-## 架构一览
-
-```text
-浏览器（主控台 / 配置 / 报告）
-        │ HTTP + SSE，仅 localhost
-        ▼
-mrec 本地后端（单进程）
-  ├─ 会话协调器：状态机、会话落盘、事件广播
-  ├─ 采集线程：系统声 / 麦克风 / 全屏抓取 + 关键帧判定 / 全局快捷键
-  └─ 会后 AI 工作线程：分片 ASR → OCR → VLM → LLM → HTML 报告
-        │
-        ▼
-data/sessions/<会话>/  ← 事实来源：WAV/FLAC、JPEG、JSONL、缓存、报告
+```powershell
+winget install --id Gyan.FFmpeg -e
+# 或：scoop install ffmpeg
 ```
 
-录制与 AI 处理不共享生命周期；浏览器只是控制台和查看器，关掉页面不会中断录制。AI 处理只读取已落盘的会话素材，把结果写回同一会话目录。
+### 安装与启动
 
-## 目录结构
+```powershell
+git clone https://github.com/boco-cores/mrec.git
+cd mrec
 
-```text
-meeting-recorder/
-├─ README.md
-├─ LICENSE
-├─ CONTRIBUTING.md
-├─ config.example.yaml        # 配置样例（复制为 config.yaml 后本地修改）
-├─ requirements.txt
-├─ requirements-dev.txt
-├─ docs/
-│  └─ PLAN.md                 # 实施计划（待审核）
-├─ mrec/
-│  ├─ core/                   # 配置、会话、事件总线、时钟
-│  ├─ capture/                # 设备探测、音频、抓屏、关键帧、快捷键
-│  ├─ ai/                     # 模型客户端、ASR/OCR/VLM/LLM、缓存
-│  ├─ report/                 # 时间轴组装、HTML 模板、导出
-│  └─ web/                    # 本地 HTTP API、SSE、静态前端
-├─ tests/                     # 单元测试与集成测试
-└─ data/                      # 运行时数据，默认不提交到 Git
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+Copy-Item config.example.yaml config.yaml
+
+# 推荐：密钥只放环境变量，不写进配置文件
+$env:MINIMAX_API_KEY = "sk-your-minimax-key"
+$env:DEEPSEEK_API_KEY = "sk-your-deepseek-key"
+
+.\.venv\Scripts\python.exe -m mrec --open
 ```
 
-各模块的职责边界见实施计划中的「模块边界」一节；当前只创建了包目录，尚未编写业务代码。
+浏览器打开 <http://127.0.0.1:8765>。也可以直接双击 `start-mrec.bat`；`start-mrec.vbs` 可在后台无黑窗启动。
 
-## 配置与密钥
+> 首次启动会自动创建数据目录。若默认端口被占用，可用 `--port 8766` 指定其他端口；`--host` 只接受回环地址，这是有意的安全限制。
 
-- 复制 `config.example.yaml` 为 `config.yaml` 后按需修改；`config.yaml` 已在 `.gitignore` 中。
-- API 密钥建议通过环境变量提供，例如 `DEEPSEEK_API_KEY`、`MINIMAX_API_KEY`，不要把真实密钥写进仓库。
-- 配置页返回密钥时必须脱敏；日志和错误信息中不得输出完整密钥或会议内容。
+### 录制一场会议
 
-## 隐私与合规
+1. 在控制台确认连接状态与录制状态为「空闲」。
+2. 点击「开始录制」，或按 `Ctrl+Alt+R`。首次使用请允许系统音频设备访问。
+3. 共享屏幕讲解时，mrec 自动抓取变化后的关键帧；也可按 `Ctrl+Alt+K` 手动标记。
+4. 中途离开可按 `Ctrl+Alt+P` 暂停，`Ctrl+Alt+S` 停止。**关闭浏览器标签页不会停止录制**；重新打开页面会从后端状态恢复显示。
+5. 录制结束后在历史会话中点击「生成纪要」。处理完成后可预览报告或导出。
 
-- 后端只监听 `127.0.0.1`，不提供公网访问，也不内置遥测或云端同步。
-- 会议素材默认只保存在本机；只有当你配置并触发云端 AI 处理时，对应音频或截图才会发送到你指定的服务商。
-- 录制包含他人声音或屏幕内容的会议前，请先告知参会者并取得必要同意，遵守所在地法律与组织规定。
-- 请勿在 Issue、PR 或测试夹具中提交真实会议录音、截图、逐字稿或 API 密钥。
+默认快捷键（可在 `config.yaml` 的 `hotkeys` 中修改）：
 
-## 参与贡献
+| 动作 | 默认值 |
+| --- | --- |
+| 开始录制 | `Ctrl+Alt+R` |
+| 手动标记 | `Ctrl+Alt+K` |
+| 暂停 / 继续 | `Ctrl+Alt+P` |
+| 停止 | `Ctrl+Alt+S` |
 
-项目目前处于设计评审阶段。欢迎先通过 Issue 讨论需求、风险和实现建议；计划确认后再按阶段接受代码贡献。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+> 暂停期间不写入新的音频与自动关键帧，恢复后时间轴连续；停止后的会话才能启动 AI 处理。
+
+## 配置
+
+配置文件为仓库根目录的 `config.yaml`（由 `config.example.yaml` 复制而来，已被 `.gitignore` 忽略）。也支持 `--config path/to/config.yaml`。
+
+### AI 角色与默认分配
+
+| 角色 | 默认协议 | 默认服务 / 模型 | 用途 |
+| --- | --- | --- | --- |
+| `asr` | `minimax_asr` | MiniMax 中国站 `/v1/speech_to_text` · `asr-1.0` | 双轨音频切片转写、时间戳拼接 |
+| `ocr` | `openai` | DeepSeek `https://api.deepseek.com` · `deepseek-flash` | 关键帧文字提取（走多模态聊天接口） |
+| `vision` | `openai` | MiniMax `https://api.minimax.cn/v1` · `MiniMax-M3.1-Flash` | 仅对图表等需要理解的帧做画面描述（`only_for: chart`） |
+| `llm` | `openai` | MiniMax `https://api.minimax.cn/v1` · `MiniMax-M3.1-Flash` | 汇总摘要、待办、风险、关键帧索引 |
+
+每个角色都有独立的 `provider`、`protocol`、`base_url`、`api_key`、`model`、`timeout_s`、`max_retries`。`api_key` 可以写 `${ENV_NAME}` 占位符，也可以留空后在控制台配置页填写。
+
+**重要说明**
+
+- 默认模型与端点按 2026-12-23 可查的官方文档整理，集中放在 `mrec/core/config.py` 与 `config.example.yaml`。服务商可能调整模型名或协议，上线前请在配置页点「测试连接」，必要时改成你账号可用的模型。
+- DeepSeek 官方没有公开的独立 ASR 端点；本项目默认用 MiniMax 做 ASR、DeepSeek 做 OCR、MiniMax 做视觉与纪要，也可以按角色替换成任意兼容服务。
+- MiniMax ASR 协议与 OpenAI `/audio/transcriptions` **不同**：前者是 `/speech_to_text` multipart（`model` + `file`），后者是 `/audio/transcriptions`。不要把 MiniMax 的 Key 配到 `openai` 协议的 ASR 上。
+- MiniMax `MiniMax-M3.1-Flash` 的思考模式只能开启；适配器不会发送它不支持的 `temperature` / `top_p` 给该模型。`llm.temperature` 仅用于兼容的 OpenAI 风格模型。
+- OCR 走 OpenAI 兼容多模态聊天接口；不同服务对图片格式/大小限制不同，失败会在处理状态与日志中可见，不会破坏原始素材。
+
+### 采集与其它配置
+
+```yaml
+capture:
+  probe_interval_ms: 1000   # 场景探测间隔
+  probe_width: 480          # 探测缩略图宽度
+  scene_threshold: 0.15     # 像素变化阈值
+  phash_threshold: 5        # 感知哈希汉明距离阈值
+  max_gap_s: 60             # 超过此时长未变化也会补一帧
+  settle_ms: 800            # 场景稳定等待时间
+  jpeg_quality: 92
+  audio_rate: 48000
+  keep_wav: false           # 处理成功后是否保留临时 WAV
+  speaker: ""               # 留空=默认系统扬声器（回环）
+  microphone: ""            # 留空=默认麦克风
+hotkeys: { ... }
+server:
+  host: 127.0.0.1           # 只允许回环地址
+  port: 8765
+  data_dir: data            # 相对 config.yaml 所在目录
+processing:
+  auto_start: false         # 停止后是否自动启动 AI 管线
+```
+
+## 数据与隐私
+
+所有数据默认保存在本机 `data/sessions/<session_id>/`：
+
+```
+meta.json            # 会话元数据、状态、时长、错误
+audio/
+  sys.wav            # 系统声回环（默认处理后删除，keep_wav=true 可保留）
+  mic.wav            # 麦克风
+frames.jsonl         # 关键帧与触发原因（事实记录）
+marks.jsonl          # 手动标记
+frames/              # JPEG 关键帧图片
+transcript.json      # AI 转写与时间戳
+frames_ai.json       # 每帧 OCR / 视觉理解结果
+summary.json         # 结构化纪要
+summary.md           # 纪要 Markdown
+report.html          # 离线报告（相对路径引用 frames/）
+export.html          # 单文件报告（图片 base64 内嵌）
+report.md / report.docx / report.pdf
+cache/               # 分片转写与逐帧 AI 结果缓存，用于断点续跑
+```
+
+- **不会上传**：除配置的 AI 请求外，mrec 不向任何服务发送遥测。音频、截图与报告只存在本机，除非你自己调用 AI 服务。
+- **AI 请求会发送什么**：ASR 接收音频切片；OCR/Vision 接收关键帧图片；LLM 接收转写与帧描述摘要。请按你的会议内容与合规要求选择服务商。
+- **密钥**：不写入日志、不进入 Git、不经 API 明文回显。前端只能看到 `***` 掩码或占位符。
+- **录制告知**：录制会议前请取得参会者同意并遵守适用法律。公开仓库中不要提交真实会议素材或 `config.yaml`。
+
+## 开发与测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest ruff
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check mrec tests
+```
+
+测试全部使用合成音频、生成的图片与假 HTTP 客户端；**不会发起真实云端请求**。覆盖：
+
+- `tests/test_core.py`：配置校验/环境变量展开/密钥脱敏、原子写、状态机与时钟。
+- `tests/test_capture.py`：真实音频写入/暂停恢复（假 soundcard）、关键帧判定、会话服务状态机与恢复。
+- `tests/test_server.py`：HTTP API、SSE、配置保存/脱敏、路径穿越保护。
+- `tests/test_ai.py`：客户端重试/错误分类、ASR 协议差异、ffmpeg 合成 WAV 的转码/切片、缓存、全管线与真实 ReportBuilder 集成。
+- `tests/test_report.py`：离线 HTML/单文件/Markdown/Word/PDF 渲染、时间轴归位、转义与降级。
+
+### 真实环境冒烟
+
+在没有真实 API Key 的情况下，已验证：Windows 真实音频回环与麦克风录制、Pillow 抓屏、手动标记、服务启动与静态页面、报告渲染。云端 AI 端到端仍需你填入可用 Key 后，在控制台点击「测试连接」再跑一次「生成纪要」；这是外部凭据依赖，不是自动化测试的一部分。
+
+## 已知限制
+
+- **仅 Windows**：WASAPI 与部分采集实现依赖 Windows；非 Windows 平台不在 v0.1 支持范围。
+- **全屏抓取而非视频录制**：抓的是主显示器全屏变化关键帧；被最小化或切到后台的会议窗口无法单独抓取。多显示器、指定窗口抓取尚未实现。
+- **回环设备差异**：蓝牙耳机或部分声卡驱动的 WASAPI loopback 可能无声或报错。控制台会展示音轨错误；请切换到可用的扬声器/耳机，或参考系统「立体声混音」。
+- **外放回声**：用扬声器外放并同时录麦克风可能把自己的声音重复录入；建议戴耳机。
+- **ASR 时间精度**：切片在静音点切分并拼接，受服务返回时间戳粒度影响；并非逐词强制对齐。不同服务的转写质量与语言支持由服务商决定。
+- **说话人分离**：当前仅以双轨标记（系统声/麦克风）区分来源；不做声纹聚类或多人说话人分离。
+- **AI 输出需复核**：自动纪要是草稿，可能存在遗漏或误读，请以原始转写与截图为依据。
+- **P3 扩展未全部包含**：导入已有 MP4、系统托盘图标、更多设备选择 UI 尚未实现，见路线图。
+
+## 路线图
+
+- [x] P0 采集骨架：双轨录音、关键帧、会话状态机、最小控制台
+- [x] P1 关键帧时间轴、SSE、会话恢复与历史
+- [x] P2 四角色 AI 配置、连接测试、ASR/OCR/Vision/LLM 管线、断点缓存、离线 HTML 报告
+- [x] P3（部分）单文件 HTML、Markdown/Word/PDF 导出、启动脚本
+- [ ] P3 导入已有 MP4 并复用时间轴/报告管线
+- [ ] P3 托盘图标、更细粒度的设备选择与自动更新提示
+- [ ] 可选第三方说话人分离（默认关闭）
+
+详细设计与决策记录见 [`docs/PLAN.md`](docs/PLAN.md)；各阶段范围与验收标准也记录在该文件中。
+
+## 贡献
+
+欢迎 Issue 与 PR。提交前请：
+
+1. 只使用合成或脱敏素材，不提交真实会议录音、截图、API Key 或 `data/`。
+2. 运行 `pytest`；涉及采集的改动请说明是否在真实 Windows 设备上验证。
+3. 新的 AI 服务商请以协议适配器方式接入，不把密钥或供应商特有逻辑散落到管线中。
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 fenghaichao
+[MIT](LICENSE) © mrec contributors

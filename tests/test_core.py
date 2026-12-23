@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+import yaml
+
+from mrec.core import (
+    ConfigError,
+    ConfigManager,
+    EventBus,
+    SessionClock,
+    SessionError,
+    SessionStore,
+    expand_env,
+    format_duration,
+    validate_config,
+)
+from mrec.core.config import DEFAULT_CONFIG
+
+
+def test_clock_relative_and_epoch():
+    clock = SessionClock(t0_epoch_ms=1_700_000_000_000)
+    first = clock.now_ms()
+    assert clock.epoch_ms(1500) == 1_700_000_001_500
+    assert clock.iso(1500).endswith("+08:00") or clock.iso(1500).endswith("Z")
+    assert format_duration(65_000) == "01:05"
+    assert format_duration(3_665_000) == "01:01:05"
+    assert clock.now_ms() >= first
+
+
+def test_config_defaults_and_env_expansion(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_MREC_KEY", "secret-value")
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump({"ai": {"llm": {"api_key": "${TEST_MREC_KEY}", "model": "m"}}}),
+        encoding="utf-8",
+    )
+    manager = ConfigManager(path)
+    assert manager.resolved["ai"]["llm"]["api_key"] == "secret-value"
+    public = manager.public()
+    assert public["ai"]["llm"]["api_key"] == ""
+    assert public["ai"]["llm"]["api_key_set"] is True
+    assert public["ai"]["llm"]["api_key_source"] == "env"
+    assert "secret-value" not in json.dumps(public)
+    assert manager.raw["ai"]["llm"]["api_key"] == "${TEST_MREC_KEY}"
+    assert expand_env({"a": "${NOPE_X}", "b": ["${TEST_MREC_KEY}"]}) == {
+        "a": "",
+        "b": ["secret-value"],
+    }
+
+
+def test_config_update_preserves_masked_key_and_atomic(tmp_path):
+    path = tmp_path / "config.yaml"
+    manager = ConfigManager(path)
+    manager.update({"ai": {"llm": {"api_key": "sk-abc", "model": "x"}}})
+    manager.update({"ai": {"llm": {"api_key": "", "model": "y"}}})
+    assert manager.resolved["ai"]["llm"]["api_key"] == "sk-abc"
+    assert manager.resolved["ai"]["llm"]["model"] == "y"
+    manager.update({"ai": {"llm": {"clear_api_key": True}}})
+    assert manager.resolved["ai"]["llm"]["api_key"] == ""
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_config_rejects_bad_values(tmp_path):
+    with pytest.raises(ConfigError):
+        ConfigManager(tmp_path / "missing.yaml").update({"server": {"host": "0.0.0.0"}})
+    with pytest.raises(ConfigError):
+        ConfigManager(tmp_path / "missing.yaml").update({"server": {"port": 0}})
+    bad = dict(DEFAULT_CONFIG)
+    bad["ai"] = dict(DEFAULT_CONFIG["ai"])
+    bad["ai"]["llm"] = dict(DEFAULT_CONFIG["ai"]["llm"], protocol="unknown")
+    with pytest.raises(ConfigError):
+        validate_config(bad)
+
+
+def test_session_atomic_write_and_traversal(tmp_path):
+    store = SessionStore(tmp_path)
+    meta = store.create_session(1_700_000_000_000, title="测试会议")
+    sid = meta["id"]
+    assert meta["title"] == "测试会议"
+    assert meta["status"] == "recording"
+    assert (tmp_path / "sessions" / sid / "audio").is_dir()
+    store.write_json(tmp_path / "sessions" / sid / "meta.json", {"x": 1})
+    assert store.read_json(tmp_path / "sessions" / sid / "meta.json") == {"x": 1}
+    assert not list((tmp_path / "sessions" / sid).glob(".*.tmp"))
+    with pytest.raises(SessionError):
+        store.session_dir("../escape")
+    with pytest.raises(SessionError):
+        store.session_dir("a/b")
+    with pytest.raises(SessionError):
+        store.read_meta("nonexistent")
+
+
+def test_jsonl_append_and_trailing_corruption(tmp_path):
+    store = SessionStore(tmp_path)
+    sid = store.create_session(1_700_000_000_000)["id"]
+    store.append_jsonl(sid, "frames.jsonl", {"ts": 100, "file": "a.jpg"})
+    store.append_jsonl(sid, "frames.jsonl", {"ts": 200, "file": "b.jpg"})
+    path = tmp_path / "sessions" / sid / "frames.jsonl"
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"ts": 300, "file": "half')
+    assert store.read_jsonl(sid, "frames.jsonl") == [
+        {"ts": 100, "file": "a.jpg"},
+        {"ts": 200, "file": "b.jpg"},
+    ]
+
+
+def test_rebuild_meta_and_recover_orphans(tmp_path):
+    store = SessionStore(tmp_path)
+    sid = store.create_session(1_700_000_000_000)["id"]
+    store.append_jsonl(sid, "frames.jsonl", {"ts": 1500, "file": "frames/a.jpg"})
+    store.append_jsonl(sid, "marks.jsonl", {"ts": 2200, "kind": "mark"})
+    meta = store.rebuild_meta(sid)
+    assert meta["frames_count"] == 1
+    assert meta["marks_count"] == 1
+    assert meta["duration_ms"] == 2200
+    recovered = store.recover_orphans(set())
+    assert recovered == [sid]
+    meta = store.read_meta(sid)
+    assert meta["status"] == "interrupted"
+    assert meta["frames_count"] == 1
+    assert store.recover_orphans(set()) == []
+    assert store.recover_orphans({sid}) == []
+    assert store.read_meta(sid)["status"] == "interrupted"
+
+
+def test_repair_wav(tmp_path):
+    store = SessionStore(tmp_path)
+    wav = tmp_path / "audio.wav"
+    pcm = b"\x00\x01" * 100
+    header = b"RIFF" + (0).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+    header += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (48000).to_bytes(4, "little")
+    header += (96000).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    header += b"data" + (0).to_bytes(4, "little")
+    wav.write_bytes(header + pcm)
+    assert store.repair_wav(wav) is True
+    data = wav.read_bytes()
+    assert int.from_bytes(data[4:8], "little") == len(data) - 8
+    assert int.from_bytes(data[40:44], "little") == len(pcm)
+    assert store.repair_wav(wav) is False
+
+
+def test_event_bus_publishes_and_drops_oldest():
+    bus = EventBus(max_queue=2)
+    q = bus.subscribe()
+    bus.publish("a")
+    bus.publish("b", {"n": 2})
+    bus.publish("c")
+    assert q.qsize() == 2
+    assert q.get_nowait()["type"] == "b"
+    assert q.get_nowait()["type"] == "c"
+    bus.unsubscribe(q)
+    assert bus.subscriber_count == 0
+
+
+def test_list_sessions_newest_first(tmp_path):
+    store = SessionStore(tmp_path)
+    a = store.create_session(1_700_000_000_000)
+    b = store.create_session(1_700_000_001_000)
+    c = store.create_session(1_700_000_001_000)
+    assert len({a["id"], b["id"], c["id"]}) == 3
+    assert store.list_sessions()[0]["t0_epoch_ms"] >= store.list_sessions()[-1]["t0_epoch_ms"]

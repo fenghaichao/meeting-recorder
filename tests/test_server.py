@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from mrec.capture.service import RecorderService
+from mrec.core import ConfigManager, EventBus, SessionStore
+from mrec.server import create_app
+
+
+class Clock:
+    def __init__(self, t0):
+        self.t0 = t0
+        self.raw = 0
+        self.paused_at = None
+        self.paused_total = 0
+
+    def now_ms(self):
+        current = self.paused_at if self.paused_at is not None else self.raw
+        return current - self.paused_total
+
+    def advance(self, ms):
+        self.raw += ms
+
+    def pause(self):
+        if self.paused_at is None:
+            self.paused_at = self.raw
+
+    def resume(self):
+        if self.paused_at is not None:
+            self.paused_total += self.raw - self.paused_at
+            self.paused_at = None
+
+
+class Audio:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.alive = False
+
+    def start(self):
+        self.alive = True
+        self.kwargs["on_first_frame"](12)
+
+    def join(self, timeout=None):
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+
+class Screen:
+    def __init__(self, **kwargs):
+        self.clock = kwargs["clock"]
+        self.saver = kwargs["saver"]
+        self.alive = False
+
+    def start(self):
+        self.alive = True
+
+    def join(self, timeout=None):
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+    def manual_capture(self):
+        image = Image.new("RGB", (64, 40), (10, 40, 80))
+        return self.saver(image, self.clock.now_ms(), "manual", ["manual"], image, 0.0, 123)
+
+
+class Hotkey:
+    def __init__(self, bindings, callbacks, on_error=None):
+        self.bindings = bindings
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.started = False
+
+
+class GoodPipeline:
+    def __init__(self, store, config_manager, bus=None):
+        self.store = store
+
+    def run(self, sid):
+        self.store.write_pipeline_state(sid, {"status": "done", "stages": {}})
+        return {"status": "done"}
+
+
+@pytest.fixture()
+def app_env(tmp_path):
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<!doctype html><title>mrec</title>", encoding="utf-8")
+    store = SessionStore(tmp_path / "data")
+    config = ConfigManager(tmp_path / "config.yaml")
+    bus = EventBus()
+    clocks = []
+
+    def clock_factory(t0):
+        c = Clock(t0)
+        clocks.append(c)
+        return c
+
+    service = RecorderService(
+        store,
+        config,
+        bus,
+        clock_factory=clock_factory,
+        audio_factory=Audio,
+        screen_factory=Screen,
+        hotkey_factory=Hotkey,
+        pipeline_factory=GoodPipeline,
+        start_hotkeys=False,
+    )
+    app = create_app(service=service, static_dir=static)
+    with TestClient(app) as client:
+        yield client, service, store, config, clocks, bus
+
+
+def test_index_and_state(app_env):
+    client, *_ = app_env
+    assert client.get("/").status_code == 200
+    assert "mrec" in client.get("/").text
+    state = client.get("/api/state").json()
+    assert state["status"] == "idle"
+    assert state["active_session_id"] is None
+    assert state["config_ready"] is False  # 未配置 ASR/LLM 密钥
+    assert client.get("/api/sessions").json() == {"sessions": []}
+
+
+def test_recording_lifecycle_api(app_env):
+    client, service, store, config, clocks, bus = app_env
+    started = client.post("/api/record/start", json={"title": "产品周会"})
+    assert started.status_code == 200
+    sid = started.json()["id"]
+    assert started.json()["title"] == "产品周会"
+    assert client.get("/api/state").json()["status"] == "recording"
+    assert client.post("/api/record/start", json={}).status_code == 409
+    clocks[0].advance(1000)
+    assert client.post("/api/record/pause").json()["status"] == "paused"
+    assert client.post("/api/record/mark").status_code == 409
+    clocks[0].advance(3000)
+    assert client.post("/api/record/resume").json()["status"] == "recording"
+    clocks[0].advance(500)
+    marked = client.post("/api/record/mark")
+    assert marked.status_code == 200
+    frame = marked.json()
+    assert frame["source"] == "manual" and frame["ts"] == 1500
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["frames_count"] == 1
+    assert detail["frames"][0]["id"] == frame["id"]
+    assert detail["marks"][0]["frame_id"] == frame["id"]
+    assert detail["reports"] == {"html": False, "export_html": False, "md": False, "docx": False, "pdf": False}
+    image = client.get(f"/api/sessions/{sid}/frames/{Path(frame['file']).name}")
+    assert image.status_code == 200
+    assert image.headers["content-type"] == "image/jpeg"
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 404
+    assert client.post(f"/api/sessions/{sid}/process").status_code == 409
+    assert client.delete(f"/api/sessions/{sid}").status_code == 409
+    stopped = client.post("/api/record/stop")
+    assert stopped.json()["status"] == "stopped"
+    assert stopped.json()["duration_ms"] == 1500
+    sessions = client.get("/api/sessions").json()["sessions"]
+    assert len(sessions) == 1 and sessions[0]["id"] == sid
+    processed = client.post(f"/api/sessions/{sid}/process")
+    assert processed.status_code == 200 and processed.json()["status"] == "processing"
+    service.wait_for_processing(5)
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["status"] == "done"
+    assert client.delete(f"/api/sessions/{sid}").json() == {"ok": True}
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert client.get("/api/sessions/no-such-session").status_code == 404
+
+
+def test_reports_and_media_routes(app_env):
+    client, service, store, config, clocks, bus = app_env
+    sid = client.post("/api/record/start", json={}).json()["id"]
+    service.stop_recording()
+    directory = store.session_dir(sid)
+    reports = directory / "reports"
+    reports.mkdir(exist_ok=True)
+    (reports / "report.html").write_text("<h1>纪要</h1>", encoding="utf-8")
+    (reports / "export.html").write_text("<h1>离线</h1>", encoding="utf-8")
+    (reports / "report.md").write_text("# 纪要", encoding="utf-8")
+    (reports / "report.docx").write_bytes(b"PK\x03\x04fake")
+    (reports / "report.pdf").write_bytes(b"%PDF-1.4 fake")
+    audio = directory / "audio"
+    audio.mkdir(exist_ok=True)
+    (audio / "sys.wav").write_bytes(b"RIFFfake")
+    (audio / "sys.flac").write_bytes(b"fLaCfake")
+    html = client.get(f"/api/sessions/{sid}/report")
+    assert html.status_code == 200
+    assert html.headers["content-type"].startswith("text/html")
+    assert html.headers["content-disposition"].startswith("inline")
+    assert "纪要" in html.text
+    export = client.get(f"/api/sessions/{sid}/export?format=html")
+    assert export.status_code == 200
+    assert export.headers["content-disposition"].startswith("attachment")
+    assert "离线" in export.text
+    md = client.get(f"/api/sessions/{sid}/export?format=md")
+    assert md.status_code == 200 and md.headers["content-type"].startswith("text/markdown")
+    docx = client.get(f"/api/sessions/{sid}/export?format=docx")
+    assert docx.status_code == 200 and docx.content.startswith(b"PK")
+    pdf = client.get(f"/api/sessions/{sid}/export?format=pdf")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+    assert client.get(f"/api/sessions/{sid}/export?format=exe").status_code == 400
+    wav = client.get(f"/api/sessions/{sid}/audio/sys.wav")
+    assert wav.status_code == 200 and wav.headers["content-type"] == "audio/wav"
+    flac = client.get(f"/api/sessions/{sid}/audio/sys.flac")
+    assert flac.status_code == 200 and flac.headers["content-type"] == "audio/flac"
+    assert client.get(f"/api/sessions/{sid}/audio/..%2Fmeta.json").status_code in {400, 404}
+    assert client.get(f"/api/sessions/{sid}/frames/..%2Fmeta.json").status_code in {400, 404}
+    assert client.get(f"/api/sessions/{sid}/frames/nope.jpg").status_code == 404
+
+
+def test_config_api_masks_secret_and_validates(app_env):
+    client, service, store, config, clocks, bus = app_env
+    initial = client.get("/api/config").json()
+    assert initial["ai"]["llm"]["api_key"] == ""
+    assert initial["ai"]["llm"]["api_key_set"] is False
+    assert initial["server"]["host"] == "127.0.0.1"
+    updated = client.put(
+        "/api/config",
+        json={
+            "ai": {"llm": {"api_key": "sk-secret-value", "model": "test-model"}},
+            "capture": {"max_gap_s": 30},
+            "server": {"port": 8766},
+        },
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["ai"]["llm"]["api_key"] == ""
+    assert body["ai"]["llm"]["api_key_set"] is True
+    assert body["ai"]["llm"]["model"] == "test-model"
+    assert body["capture"]["max_gap_s"] == 30
+    assert "sk-secret-value" not in json.dumps(body)
+    raw_text = config.path.read_text(encoding="utf-8")
+    assert "sk-secret-value" in raw_text  # 本地配置保存，但 API 永不回传
+    # 空 api_key 保留已有密钥
+    again = client.put("/api/config", json={"ai": {"llm": {"api_key": "", "model": "another"}}}).json()
+    assert again["ai"]["llm"]["api_key_set"] is True
+    assert again["ai"]["llm"]["model"] == "another"
+    bad = client.put("/api/config", json={"server": {"host": "0.0.0.0"}})
+    assert bad.status_code == 400
+    assert "回环" in bad.json()["detail"]
+    bad_range = client.put("/api/config", json={"capture": {"scene_threshold": 2}})
+    assert bad_range.status_code == 400
+    cleared = client.put(
+        "/api/config", json={"ai": {"llm": {"clear_api_key": True}}}
+    ).json()
+    assert cleared["ai"]["llm"]["api_key_set"] is False
+    assert "sk-secret-value" not in config.path.read_text(encoding="utf-8")
+
+
+def test_config_connection_test_route(app_env, monkeypatch):
+    client, *_ = app_env
+    import mrec.ai as ai_pkg
+
+    seen = {}
+
+    def fake_test(role, cfg):
+        seen["role"] = role
+        seen["model"] = cfg["model"]
+        return {"ok": True, "message": "连接正常", "latency_ms": 12}
+
+    monkeypatch.setattr(ai_pkg, "test_role_connection", fake_test, raising=False)
+    result = client.post("/api/config/test", json={"role": "llm"})
+    assert result.status_code == 200
+    assert result.json() == {"ok": True, "message": "连接正常", "latency_ms": 12}
+    assert seen["role"] == "llm"
+    assert seen["model"] == "MiniMax-M3.1-Flash"
+    assert client.post("/api/config/test", json={"role": "bad"}).status_code == 400
+
+
+def test_request_validation_errors_are_chinese(app_env):
+    client, *_ = app_env
+    result = client.post("/api/record/start", json={"title": "x" * 200})
+    assert result.status_code == 422
+    assert isinstance(result.json()["detail"], str)
+    assert "title" in result.json()["detail"]
