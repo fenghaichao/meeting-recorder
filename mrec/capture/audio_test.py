@@ -7,9 +7,9 @@
 from __future__ import annotations
 
 import math
-import sys
 from typing import Any
 
+from .com import ensure_com_initialized
 from .devices import (
     DeviceError,
     load_soundcard,
@@ -31,35 +31,6 @@ def _to_db(value: float) -> float:
     if value <= 0:
         return -120.0
     return max(-120.0, 20.0 * math.log10(value))
-
-
-def _com_init() -> bool:
-    """初始化当前线程的 COM；返回 True 表示需要在本线程反初始化。"""
-    if sys.platform != "win32":
-        return False
-    try:
-        import ctypes
-
-        ole32 = ctypes.WinDLL("ole32")
-        # COINIT_MULTITHREADED
-        hr = ole32.CoInitializeEx(ctypes.c_void_p(None), ctypes.c_uint(0x2))
-    except Exception:
-        return False
-    unsigned = hr & 0xFFFFFFFF
-    # S_OK(0) 与 S_FALSE(1) 都表示本线程已完成初始化；RPC_E_CHANGED_MODE
-    # 表示线程早已是 STA，此时不能反初始化。
-    return unsigned in (0, 1)
-
-
-def _com_uninit(owned: bool) -> None:
-    if not owned:
-        return
-    try:
-        import ctypes
-
-        ctypes.WinDLL("ole32").CoUninitialize()
-    except Exception:
-        pass
 
 
 def test_audio_device(
@@ -104,7 +75,8 @@ def test_audio_device(
     peak = 0.0
     sum_squares = 0.0
     total = 0
-    owned = _com_init()
+    # 试录线程自己持有 COM 公寓，避免设备枚举落到未初始化 COM 的线程上。
+    ensure_com_initialized()
     try:
         with device.recorder(samplerate=rate, channels=channels, blocksize=blocksize) as recorder:
             for _ in range(blocks):
@@ -124,8 +96,6 @@ def test_audio_device(
         raise
     except Exception as exc:
         raise DeviceError(f"{label}设备「{resolved}」打开成功但读取失败：{exc}") from exc
-    finally:
-        _com_uninit(owned)
 
     if total == 0:
         raise DeviceError(f"{label}设备「{resolved}」没有返回任何音频数据，请检查设备是否被静音或独占。")

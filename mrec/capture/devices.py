@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
+
+from .com import ensure_com_initialized
 
 
 class DeviceError(RuntimeError):
@@ -11,6 +14,7 @@ class DeviceError(RuntimeError):
 
 def load_soundcard():
     """返回 soundcard 模块；不可用时抛出带中文说明的 DeviceError。"""
+    ensure_com_initialized()
     try:
         import soundcard as sc
     except Exception as exc:  # pragma: no cover - 依赖平台
@@ -19,6 +23,25 @@ def load_soundcard():
             "并检查系统音频服务是否正常运行。"
         ) from exc
     return sc
+
+
+def _describe_error(exc: Exception) -> str:
+    """把底层异常翻译成用户能看懂的一句话。"""
+    text = f"{type(exc).__name__}: {exc}"
+    if "0x800401f0" in str(exc):
+        text += "（音频设备的 COM 通道已失效，重试或重启 mrec 服务即可恢复）"
+    return text
+
+
+def _with_com_retry(func: Callable[[], Any]) -> Any:
+    """执行 COM 相关调用；遇到 COM 公寓失效时重建一次再试。"""
+    try:
+        return func()
+    except Exception as exc:
+        if "0x800401f0" not in str(exc):
+            raise
+        ensure_com_initialized(force=True)
+        return func()
 
 
 def _safe_name(obj: Any) -> str:
@@ -34,7 +57,7 @@ def list_audio_devices() -> dict[str, Any]:
     sc = load_soundcard()
     result: dict[str, Any] = {"speakers": [], "microphones": [], "default_speaker": None, "default_microphone": None}
     try:
-        for speaker in sc.all_speakers():
+        for speaker in _with_com_retry(sc.all_speakers):
             result["speakers"].append(
                 {
                     "name": _safe_name(speaker),
@@ -43,9 +66,9 @@ def list_audio_devices() -> dict[str, Any]:
                 }
             )
     except Exception as exc:
-        result["speaker_error"] = str(exc)
+        result["speaker_error"] = _describe_error(exc)
     try:
-        for mic in sc.all_microphones(include_loopback=False):
+        for mic in _with_com_retry(lambda: sc.all_microphones(include_loopback=False)):
             result["microphones"].append(
                 {
                     "name": _safe_name(mic),
@@ -54,19 +77,19 @@ def list_audio_devices() -> dict[str, Any]:
                 }
             )
     except Exception as exc:
-        result["microphone_error"] = str(exc)
+        result["microphone_error"] = _describe_error(exc)
     try:
-        default_speaker = sc.default_speaker()
+        default_speaker = _with_com_retry(sc.default_speaker)
         if default_speaker is not None:
             result["default_speaker"] = _safe_name(default_speaker)
     except Exception as exc:
-        result["default_speaker_error"] = str(exc)
+        result["default_speaker_error"] = _describe_error(exc)
     try:
-        default_mic = sc.default_microphone()
+        default_mic = _with_com_retry(sc.default_microphone)
         if default_mic is not None:
             result["default_microphone"] = _safe_name(default_mic)
     except Exception as exc:
-        result["default_microphone_error"] = str(exc)
+        result["default_microphone_error"] = _describe_error(exc)
     return result
 
 

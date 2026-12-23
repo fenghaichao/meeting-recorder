@@ -189,6 +189,7 @@ idle
 - 外放会使麦克风轨录进扬声器回声；界面提示佩戴耳机，录音检查提示双轨是否都有信号。
 - 两轨分别转写，段落按时间合并并标记 `speaker: me | other`；不声称能区分多位「他方」说话人。
 - `keep_wav: false` 时，仅在整条会后管线成功且报告生成后删除 WAV；默认保留原始 WAV 直至管线成功，失败或中断时绝不删除。
+- **COM 公寓铁律**：WASAPI 设备枚举依赖线程级 COM 公寓，而 `soundcard` 只在首次导入它的线程上初始化 COM；该线程一旦被回收（FastAPI 线程池），进程失去唯一 MTA 公寓，枚举会以 `CO_E_NOTINITIALIZED(0x800401f0)` 失败。因此 `mrec.capture.com.ensure_com_initialized()` 由每个接触音频的线程各自初始化 MTA，服务启动时预热并让长期存活的线程持有公寓；枚举失败时自动重建 COM 并重试一次。导入顺序也必须遵守：先导入 `soundcard` 再初始化 COM，否则它的 `check_error` 会因第二次初始化返回 `S_FALSE` 而让导入直接失败。
 
 ### 5.2 全屏关键帧
 

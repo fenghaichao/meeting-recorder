@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core.clock import SessionClock
+from .com import ensure_com_initialized
 from .devices import DeviceError, open_loopback, open_microphone, resolve_microphone_name, resolve_speaker_name
 
 
@@ -89,6 +90,9 @@ class AudioTrackRecorder(threading.Thread):
     def run(self) -> None:
         import numpy as np
 
+        # 采集线程自己初始化 COM 公寓：soundcard 的设备枚举依赖线程级 COM，
+        # 而这个线程与首次导入 soundcard 的线程并不是同一个。
+        ensure_com_initialized()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         wav_file = None
         recorder = None

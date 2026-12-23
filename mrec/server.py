@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from mrec.capture.audio_test import test_audio_device
+from mrec.capture.com import ensure_com_initialized
 from mrec.capture.devices import DeviceError, list_audio_devices
 from mrec.capture.service import RecorderService, ServiceError
 from mrec.core import ConfigError, ConfigManager, EventBus, SessionNotFound, SessionStore
@@ -86,6 +87,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # 主线程持有 COM 公寓（MTA），让音频设备枚举在整个进程生命周期内可用。
+        ensure_com_initialized()
         try:
             yield
         finally:
