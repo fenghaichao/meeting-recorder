@@ -318,6 +318,13 @@ def create_app(
         except Exception as exc:  # 连接测试应返回结果而不是 500
             return {"ok": False, "message": f"连接测试失败：{exc}", "latency_ms": 0}
 
+    @app.get("/api/config/proxy")
+    def api_config_proxy() -> dict[str, Any]:
+        """返回当前进程的代理环境摘要，用于在配置页解释连接问题。"""
+        from mrec.core.proxy import describe_proxy_environment
+
+        return describe_proxy_environment()
+
     # ---------- 更新提示 ----------
     @app.get("/api/update")
     def api_update() -> dict[str, Any]:

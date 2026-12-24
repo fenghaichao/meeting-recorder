@@ -14,6 +14,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from ..core.proxy import build_client
+
 
 class AIError(RuntimeError):
     """AI 调用失败；携带 HTTP 状态码与是否可重试。"""
@@ -153,7 +155,7 @@ class OpenAICompatibleClient:
 
         self._sleep: Callable[[float], None] = sleep or time.sleep
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(
+        self._client = http_client or build_client(
             timeout=httpx.Timeout(self.timeout_s),
             follow_redirects=False,
         )

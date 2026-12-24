@@ -92,6 +92,7 @@
     configLoaded: false,
     configLoading: false,
     configError: null,
+    proxyInfo: null,
     detail: null,
     detailSeq: 0,
     detailRefreshTimer: null,
@@ -4157,6 +4158,44 @@
     );
   }
 
+  function buildProxyCard() {
+    const info = state.proxyInfo;
+    if (!info || typeof info !== 'object') return null;
+    const proxies = Array.isArray(info.proxies) ? info.proxies.filter(Boolean) : [];
+    const adjusted = Boolean(info.adjusted);
+    if (!proxies.length && !adjusted) return null;
+    const fields = [];
+    if (proxies.length) {
+      fields.push(el('div', {},
+        el('div', { class: 'server-field-label', text: 'PROXY' }),
+        el('div', { class: 'server-field-value', text: proxies.join(' · ') }),
+      ));
+    }
+    if (info.no_proxy) {
+      fields.push(el('div', {},
+        el('div', { class: 'server-field-label', text: 'NO PROXY' }),
+        el('div', { class: 'server-field-value', text: info.no_proxy }),
+      ));
+    }
+    const notes = [];
+    if (adjusted) {
+      notes.push(`系统 NO_PROXY 含有部分客户端无法解析的写法，已自动规范化为「${info.normalized_no_proxy || '（空）'}」，直连白名单不受影响。`);
+    }
+    if (proxies.length) {
+      notes.push('AI 请求会经过上面列出的系统代理；若服务商无法访问，请确认代理可用，或把对应域名加入系统 NO_PROXY。');
+    }
+    return el('section', { class: 'server-card card', attrs: { 'aria-label': '系统代理信息' } },
+      el('div', {},
+        el('div', { class: 'server-title' }, icon('info'), '系统代理'),
+        el('p', { class: 'server-text', text: 'mrec 沿用系统代理环境变量访问 AI 服务商。以下信息只读，用于排查「配置了模型却连接不上」的问题。' }),
+      ),
+      el('div', {},
+        el('div', { class: 'server-fields' }, fields),
+        notes.map((text) => el('p', { class: 'server-ro-note' }, icon('info'), text)),
+      ),
+    );
+  }
+
   function renderConfig() {
     if (state.route.name !== 'config') return;
     const root = $('#view-root');
@@ -4196,6 +4235,8 @@
     page.appendChild(grid);
     page.appendChild(buildCaptureCard(cfg));
     page.appendChild(buildServerCard(cfg));
+    const proxyCard = buildProxyCard();
+    if (proxyCard) page.appendChild(proxyCard);
     root.appendChild(page);
     loadAudioDevices();
   }
@@ -4222,10 +4263,21 @@
     }
   }
 
+  async function loadProxyInfo() {
+    try {
+      const info = await apiGet('/api/config/proxy');
+      state.proxyInfo = info && typeof info === 'object' ? info : null;
+    } catch (error) {
+      state.proxyInfo = null;
+    }
+    if (state.route.name === 'config') renderConfig();
+  }
+
   function openConfig() {
     if (state.route.name !== 'config') return;
     renderConfig();
     loadConfig();
+    loadProxyInfo();
   }
 
   // ------------------------------------------------------------------------
