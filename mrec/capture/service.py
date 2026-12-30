@@ -21,6 +21,9 @@ class ServiceError(RuntimeError):
     """录制操作在当前状态下不允许。"""
 
 
+HOTKEY_ACTIONS = ("start", "mark", "pause", "stop", "auto_screenshot_off", "auto_screenshot_on")
+
+
 @dataclass
 class _ActiveSession:
     sid: str
@@ -32,6 +35,7 @@ class _ActiveSession:
     audio_workers: list[Any] = field(default_factory=list)
     screen_worker: Any = None
     status: str = "recording"
+    auto_screenshot: bool = True
 
 
 class RecorderService:
@@ -81,6 +85,7 @@ class RecorderService:
                 "active_session_id": active.sid,
                 "elapsed_ms": int(active.clock.now_ms()),
                 "session": active.meta,
+                "auto_screenshot": bool(active.auto_screenshot),
             }
         meta = None
         status = "idle"
@@ -92,7 +97,13 @@ class RecorderService:
                 elapsed = int(meta.get("duration_ms") or 0)
             except Exception:
                 meta = None
-        return {"status": status, "active_session_id": None, "elapsed_ms": elapsed, "session": meta}
+        return {
+            "status": status,
+            "active_session_id": None,
+            "elapsed_ms": elapsed,
+            "session": meta,
+            "auto_screenshot": False,
+        }
 
     def state(self) -> dict[str, Any]:
         with self._lock:
@@ -151,7 +162,7 @@ class RecorderService:
         if self._closed:
             return
         bindings = self.config_manager.resolved["hotkeys"]
-        callbacks = {action: (lambda a=action: self._dispatch_hotkey(a)) for action in ("start", "mark", "pause", "stop")}
+        callbacks = {action: (lambda a=action: self._dispatch_hotkey(a)) for action in HOTKEY_ACTIONS}
         try:
             worker = self._hotkey_factory(bindings, callbacks, on_error=lambda msg: self.bus.publish("error", {"message": msg}))
             self._hotkey_worker = worker
@@ -182,11 +193,18 @@ class RecorderService:
             elif action == "stop":
                 if self._active is not None:
                     self.stop_recording()
+            elif action in ("auto_screenshot_off", "auto_screenshot_on"):
+                if self._active is None:
+                    return
+                try:
+                    self.set_auto_screenshot(action == "auto_screenshot_on")
+                except ServiceError:
+                    return
         except Exception as exc:
             self.bus.publish("error", {"message": f"快捷键 {action} 执行失败：{exc}"})
 
     # ---------- 录制状态机 ----------
-    def start_recording(self, title: str | None = None) -> dict[str, Any]:
+    def start_recording(self, title: str | None = None, auto_screenshot: bool = True) -> dict[str, Any]:
         with self._lock:
             if self._closed:
                 raise ServiceError("服务正在关闭，无法开始录制。")
@@ -208,6 +226,7 @@ class RecorderService:
                 running=running,
                 stop=stop,
                 directory=directory,
+                auto_screenshot=bool(auto_screenshot),
             )
             self._active = active
             self._last_session_id = sid
@@ -247,6 +266,7 @@ class RecorderService:
                     running_event=running,
                     stop_event=stop,
                     config=keyframe_config,
+                    auto_screenshot=bool(auto_screenshot),
                     saver=lambda image, ts, source, reasons, probe, diff, phash: self._save_frame(
                         active, image, ts, source, reasons, probe, diff, phash
                     ),
@@ -264,6 +284,26 @@ class RecorderService:
             self._publish_state()
             self.bus.publish("session.started", meta)
             return dict(meta)
+
+    def set_auto_screenshot(self, enabled: bool) -> bool:
+        """切换当前活跃录制的自动截图开关；无活跃录制时抛出 ServiceError。"""
+        enabled = bool(enabled)
+        with self._lock:
+            active = self._active
+            if active is None or active.status not in {"recording", "paused"}:
+                raise ServiceError("当前没有正在进行的录制，无法切换自动截图。")
+            changed = active.auto_screenshot != enabled
+            active.auto_screenshot = enabled
+            worker = active.screen_worker
+        if worker is not None:
+            setter = getattr(worker, "set_auto_screenshot", None)
+            if callable(setter):
+                setter(enabled)
+        if changed:
+            with self._lock:
+                if self._active is active:
+                    self._publish_state()
+        return enabled
 
     def _on_track_first(self, active: _ActiveSession, track: str, offset_ms: int) -> None:
         with self._lock:

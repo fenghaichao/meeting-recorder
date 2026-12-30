@@ -79,6 +79,34 @@ def test_config_rejects_bad_values(tmp_path):
         validate_config(bad)
 
 
+def test_config_auto_screenshot_hotkey_defaults_and_validation(tmp_path):
+    assert DEFAULT_CONFIG["hotkeys"]["auto_screenshot_off"] == "ctrl+alt+z"
+    assert DEFAULT_CONFIG["hotkeys"]["auto_screenshot_on"] == "ctrl+alt+x"
+
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump({"hotkeys": {"start": "ctrl+alt+r", "mark": "ctrl+alt+k", "pause": "ctrl+alt+p", "stop": "ctrl+alt+s"}}),
+        encoding="utf-8",
+    )
+    manager = ConfigManager(path)
+    assert manager.resolved["hotkeys"]["auto_screenshot_off"] == "ctrl+alt+z"
+    assert manager.resolved["hotkeys"]["auto_screenshot_on"] == "ctrl+alt+x"
+    manager.update({"hotkeys": {"auto_screenshot_off": "ctrl+shift+z", "auto_screenshot_on": "ctrl+shift+x"}})
+    assert manager.resolved["hotkeys"]["auto_screenshot_off"] == "ctrl+shift+z"
+    assert manager.resolved["hotkeys"]["auto_screenshot_on"] == "ctrl+shift+x"
+
+    for action in ("auto_screenshot_off", "auto_screenshot_on"):
+        for bad_value in (None, "", "   "):
+            bad = json.loads(json.dumps(DEFAULT_CONFIG))
+            bad["hotkeys"][action] = bad_value
+            with pytest.raises(ConfigError, match=f"hotkeys.{action}"):
+                validate_config(bad)
+        missing = json.loads(json.dumps(DEFAULT_CONFIG))
+        missing["hotkeys"].pop(action)
+        with pytest.raises(ConfigError, match=f"hotkeys.{action}"):
+            validate_config(missing)
+
+
 def test_config_proxy_default_validation_and_persistence(tmp_path):
     path = tmp_path / "config.yaml"
     manager = ConfigManager(path)

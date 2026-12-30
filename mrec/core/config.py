@@ -46,6 +46,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mark": "ctrl+alt+k",
         "pause": "ctrl+alt+p",
         "stop": "ctrl+alt+s",
+        "auto_screenshot_off": "ctrl+alt+z",
+        "auto_screenshot_on": "ctrl+alt+x",
     },
     "ai": {
         "asr": {
@@ -195,7 +197,7 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigError(f"capture.{key} 必须是字符串")
 
     hotkeys = config["hotkeys"]
-    for action in ("start", "mark", "pause", "stop"):
+    for action in ("start", "mark", "pause", "stop", "auto_screenshot_off", "auto_screenshot_on"):
         if not isinstance(hotkeys.get(action), str) or not hotkeys[action].strip():
             raise ConfigError(f"hotkeys.{action} 必须是非空快捷键字符串")
 

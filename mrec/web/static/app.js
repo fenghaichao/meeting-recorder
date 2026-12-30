@@ -7,7 +7,10 @@
 (() => {
   'use strict';
 
-  const DEFAULT_HOTKEYS = { start: 'ctrl+alt+r', mark: 'ctrl+alt+k', pause: 'ctrl+alt+p', stop: 'ctrl+alt+s' };
+  const DEFAULT_HOTKEYS = {
+    start: 'ctrl+alt+r', mark: 'ctrl+alt+k', pause: 'ctrl+alt+p', stop: 'ctrl+alt+s',
+    auto_screenshot_off: 'ctrl+alt+z', auto_screenshot_on: 'ctrl+alt+x',
+  };
   const ROLE_ORDER = ['asr', 'ocr', 'vision', 'llm'];
   const ROLE_META = {
     asr: { name: '语音转写', en: 'ASR', icon: 'mic', num: '01', desc: '把系统声与麦克风录音转成带时间戳的逐字稿。' },
@@ -71,7 +74,7 @@
   }
 
   const state = {
-    apiState: { status: 'idle', active_session_id: null, elapsed_ms: 0, session: null, config_ready: false, processing_session_id: null },
+    apiState: { status: 'idle', active_session_id: null, elapsed_ms: 0, session: null, config_ready: false, processing_session_id: null, auto_screenshot: false },
     baseElapsed: 0,
     baseAt: 0,
     online: false,
@@ -100,6 +103,8 @@
     liveSeedToken: 0,
     sse: { source: null, url: null, sessionId: null, generation: 0, retryTimer: null, status: 'idle' },
     actionBusy: '',
+    autoScreenshotDraft: true,
+    autoScreenshotPending: null,
     processBusyId: '',
     deleteBusyId: '',
     archiveBusyId: '',
@@ -279,13 +284,14 @@
       session: source.session && typeof source.session === 'object' ? source.session : null,
       config_ready: Boolean(source.config_ready),
       processing_session_id: source.processing_session_id ? String(source.processing_session_id) : null,
+      auto_screenshot: Boolean(source.auto_screenshot),
     };
   }
 
   function stateSignature(s) {
     const sess = s.session || {};
     return JSON.stringify([
-      s.status, s.active_session_id, s.processing_session_id, s.config_ready,
+      s.status, s.active_session_id, s.processing_session_id, s.config_ready, Boolean(s.auto_screenshot),
       sess.id || null, sess.title || '', sess.frames_count || 0, sess.marks_count || 0,
       sess.error || '', sess.status || '', sess.duration_ms || 0,
       sess.audio && sess.audio.sys ? sess.audio.sys.offset_ms : null,
@@ -300,6 +306,35 @@
 
   function isActiveRecordingStatus(status) {
     return status === 'recording' || status === 'paused';
+  }
+
+  function isActiveRecording(s = state.apiState) {
+    return Boolean(s.active_session_id) && isActiveRecordingStatus(s.status);
+  }
+
+  function autoScreenshotDesired() {
+    if (isActiveRecording()) return Boolean(state.apiState.auto_screenshot);
+    return Boolean(state.autoScreenshotDraft);
+  }
+
+  function updateAutoScreenshotControl() {
+    const input = $('#auto-screenshot-toggle');
+    if (!input) return;
+    const active = isActiveRecording();
+    const pending = active && state.autoScreenshotPending !== null;
+    const checked = pending
+      ? Boolean(state.autoScreenshotPending)
+      : (active ? Boolean(state.apiState.auto_screenshot) : Boolean(state.autoScreenshotDraft));
+    input.checked = checked;
+    input.disabled = pending;
+    const label = input.closest ? input.closest('.hero-auto-toggle') : null;
+    if (label) label.dataset.state = pending ? 'pending' : (checked ? 'on' : 'off');
+    const hint = $('#auto-screenshot-hint');
+    if (hint) {
+      if (pending) hint.textContent = '正在切换…';
+      else if (!active) hint.textContent = checked ? '开始录制后自动留帧' : '本次录制不自动留帧';
+      else hint.textContent = checked ? '画面变化时自动留帧，可随时切换' : '已关闭，仍可手动截图';
+    }
   }
 
   function canStartRecording() {
@@ -718,6 +753,9 @@
   function applyApiState(raw) {
     const prev = state.apiState;
     const merged = normalizeState({ ...prev, ...(raw && typeof raw === 'object' ? raw : {}) });
+    const prevActive = Boolean(prev.active_session_id) && isActiveRecordingStatus(prev.status);
+    const nextActive = Boolean(merged.active_session_id) && isActiveRecordingStatus(merged.status);
+    if (prevActive && !nextActive) state.autoScreenshotDraft = true;
     const prevCur = currentSessionId(prev);
     const nextCur = currentSessionId(merged);
     const prevSig = state.stateSignature;
@@ -1151,6 +1189,22 @@
       attrs: { 'aria-label': '会议标题（可选）' },
       on: { input: (event) => { state.titleDraft = event.target.value; } },
     });
+    const autoScreenshotInput = el('input', {
+      type: 'checkbox', id: 'auto-screenshot-toggle', class: 'hero-auto-toggle-input',
+      checked: autoScreenshotDesired(),
+      attrs: { 'aria-describedby': 'auto-screenshot-hint' },
+      on: { change: handleAutoScreenshotToggle },
+    });
+    const autoScreenshotToggle = el('label', {
+      class: 'hero-auto-toggle',
+      attrs: { for: 'auto-screenshot-toggle' },
+    },
+      autoScreenshotInput,
+      el('span', { class: 'hero-auto-toggle-body' },
+        el('span', { class: 'hero-auto-toggle-title', text: '自动截图' }),
+        el('span', { class: 'hero-auto-toggle-hint', id: 'auto-screenshot-hint', text: '画面变化时自动留帧' }),
+      ),
+    );
     const controls = el('div', { class: 'hero-controls' },
       el('div', { class: 'hero-title-field' },
         el('span', { class: 'field-icon', attrs: { 'aria-hidden': 'true' } }, icon('file-text')),
@@ -1158,6 +1212,7 @@
         titleInput,
         el('span', { class: 'input-tag', text: '可选 · 最多 120 字' }),
       ),
+      autoScreenshotToggle,
       el('div', { class: 'hero-buttons', id: 'hero-buttons', attrs: { role: 'group', 'aria-label': '录制控制' } }),
     );
     const timer = el('div', { class: 'timer-block' },
@@ -1390,6 +1445,7 @@
       if (document.activeElement !== input && input.value !== state.titleDraft) input.value = state.titleDraft;
     }
     updateHeroButtons();
+    updateAutoScreenshotControl();
     renderHeroShortcuts();
     renderHeroNotices();
     renderHeroTicket();
@@ -1408,7 +1464,11 @@
     try {
       if (action === 'start') {
         const title = state.titleDraft.trim();
-        const meta = await apiPost('/api/record/start', title ? { title } : {});
+        const toggle = $('#auto-screenshot-toggle');
+        const autoScreenshot = toggle ? Boolean(toggle.checked) : Boolean(state.autoScreenshotDraft);
+        const payload = { auto_screenshot: autoScreenshot };
+        if (title) payload.title = title;
+        const meta = await apiPost('/api/record/start', payload);
         if (meta && meta.id) state.lastNotifiedStartId = meta.id;
         state.titleDraft = '';
         const input = $('#title-input');
@@ -1440,6 +1500,42 @@
       if (state.route.name === 'dashboard') updateDashboard();
       if (state.route.name === 'detail') scheduleDetailRefresh(80);
       if (state.route.name === 'history') refreshSessions({ silent: true });
+    }
+  }
+
+  async function handleAutoScreenshotToggle(event) {
+    const input = event && event.target ? event.target : $('#auto-screenshot-toggle');
+    if (!input) return;
+    const desired = Boolean(input.checked);
+    if (!isActiveRecording()) {
+      state.autoScreenshotDraft = desired;
+      updateAutoScreenshotControl();
+      return;
+    }
+    if (state.autoScreenshotPending !== null) {
+      updateAutoScreenshotControl();
+      return;
+    }
+    const previous = Boolean(state.apiState.auto_screenshot);
+    state.autoScreenshotPending = desired;
+    updateAutoScreenshotControl();
+    try {
+      const result = await apiPost('/api/record/auto-screenshot', { enabled: desired });
+      state.autoScreenshotPending = null;
+      if (result && typeof result.auto_screenshot === 'boolean') {
+        state.apiState = { ...state.apiState, auto_screenshot: result.auto_screenshot };
+        state.stateSignature = stateSignature(state.apiState);
+      }
+      updateDashboard();
+    } catch (error) {
+      state.autoScreenshotPending = null;
+      state.apiState = { ...state.apiState, auto_screenshot: previous };
+      state.stateSignature = stateSignature(state.apiState);
+      updateDashboard();
+      notifyErrorOnce(error && error.message ? error.message : '切换自动截图失败，请稍后重试。');
+    } finally {
+      state.autoScreenshotPending = null;
+      updateAutoScreenshotControl();
     }
   }
 
@@ -3650,6 +3746,8 @@
     ['mark', '手动标记', 'ctrl+alt+k'],
     ['pause', '暂停 / 恢复', 'ctrl+alt+p'],
     ['stop', '停止并保存', 'ctrl+alt+s'],
+    ['auto_screenshot_off', '停止自动截图', 'ctrl+alt+z'],
+    ['auto_screenshot_on', '开启自动截图', 'ctrl+alt+x'],
   ];
   const configUi = {
     loadToken: 0,

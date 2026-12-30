@@ -40,6 +40,11 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 class RecordStartBody(BaseModel):
     title: str | None = Field(default=None, max_length=120)
+    auto_screenshot: bool = True
+
+
+class AutoScreenshotBody(BaseModel):
+    enabled: bool
 
 
 class ImportBody(BaseModel):
@@ -161,7 +166,15 @@ def create_app(
 
     @app.post("/api/record/start")
     def api_start(body: RecordStartBody | None = None) -> dict[str, Any]:
-        return service.start_recording(title=body.title if body else None)
+        return service.start_recording(
+            title=body.title if body else None,
+            auto_screenshot=body.auto_screenshot if body else True,
+        )
+
+    @app.post("/api/record/auto-screenshot")
+    def api_auto_screenshot(body: AutoScreenshotBody) -> dict[str, Any]:
+        enabled = service.set_auto_screenshot(body.enabled)
+        return {"ok": True, "auto_screenshot": bool(enabled)}
 
     @app.post("/api/record/pause")
     def api_pause() -> dict[str, Any]:

@@ -29,6 +29,8 @@ hotkeys:
   mark: ctrl+alt+k
   pause: ctrl+alt+p
   stop: ctrl+alt+s
+  auto_screenshot_off: ctrl+alt+z   # 停止自动截图（录制/暂停中生效；空闲时静默忽略）
+  auto_screenshot_on: ctrl+alt+x    # 开启自动截图（录制/暂停中生效；空闲时静默忽略）
 
 ai:
   # 四个角色可独立配置服务商、协议、端点、模型和密钥。

@@ -65,6 +65,7 @@ class ScreenWorker(threading.Thread):
         saver: FrameSaver,
         capture: Callable[[], Image.Image] = grab_screen,
         on_error: Callable[[str], None] | None = None,
+        auto_screenshot: bool = True,
     ):
         super().__init__(name="mrec-screen", daemon=True)
         self.clock = clock
@@ -76,9 +77,47 @@ class ScreenWorker(threading.Thread):
         self.on_error = on_error
         self.decider = KeyframeDecider(config)
         self._capture_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._auto_enabled = bool(auto_screenshot)
+        self._rebaseline_pending = False
+        self._rebaseline_at_ms: int | None = None
         self.error: str | None = None
         self.probe_count = 0
         self.auto_saved_count = 0
+
+    @property
+    def auto_screenshot(self) -> bool:
+        with self._state_lock:
+            return self._auto_enabled
+
+    def set_auto_screenshot(self, enabled: bool) -> None:
+        """开启或关闭自动截图；从关闭切回开启时重置判定基准，避免立刻误存首帧。"""
+        enabled = bool(enabled)
+        with self._capture_lock:
+            with self._state_lock:
+                if enabled == self._auto_enabled:
+                    return
+                self._auto_enabled = enabled
+                if enabled:
+                    self._rebaseline_pending = True
+                    self._rebaseline_at_ms = int(self.clock.now_ms())
+                    # 立即重置间隔计时，避免旧基准的 max_gap 在下一探针误触发。
+                    self.decider.last_kept_at_ms = self._rebaseline_at_ms
+
+    def _auto_active(self) -> bool:
+        with self._state_lock:
+            return self._auto_enabled
+
+    def _consume_rebaseline(self, probe: Image.Image, now_ms: int) -> bool:
+        """若刚重新开启自动截图，则把当前画面作为基准且不落盘，返回 True。"""
+        with self._state_lock:
+            if not self._rebaseline_pending:
+                return False
+            at_ms = self._rebaseline_at_ms if self._rebaseline_at_ms is not None else now_ms
+            self._rebaseline_pending = False
+            self._rebaseline_at_ms = None
+        self.decider.mark_saved(probe, at_ms)
+        return True
 
     def _report_error(self, message: str) -> None:
         self.error = message
@@ -89,19 +128,19 @@ class ScreenWorker(threading.Thread):
                 pass
 
     def _wait_while_running(self, duration_s: float) -> bool:
-        """等待 duration_s；暂停或停止则返回 False。"""
+        """等待 duration_s；暂停、停止或自动截图被关闭则返回 False。"""
         deadline = time.monotonic() + duration_s
         while time.monotonic() < deadline:
-            if self.stop_event.is_set() or not self.running_event.is_set():
+            if self.stop_event.is_set() or not self.running_event.is_set() or not self._auto_active():
                 return False
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-        return not self.stop_event.is_set() and self.running_event.is_set()
+        return not self.stop_event.is_set() and self.running_event.is_set() and self._auto_active()
 
     def run(self) -> None:
         interval_s = self.config.probe_interval_ms / 1000.0
         next_probe = time.monotonic()
         while not self.stop_event.is_set():
-            if not self.running_event.is_set():
+            if not self.running_event.is_set() or not self._auto_active():
                 self.stop_event.wait(0.03)
                 next_probe = time.monotonic()
                 continue
@@ -113,18 +152,22 @@ class ScreenWorker(threading.Thread):
             next_probe = now_mono + interval_s
             try:
                 with self._capture_lock:
+                    if self.stop_event.is_set() or not self.running_event.is_set() or not self._auto_active():
+                        continue
                     full_image = self.capture()
-                probe = probe_thumbnail(full_image, self.config.probe_width)
-                self.probe_count += 1
-                now_ms = self.clock.now_ms()
-                reasons = self.decider.evaluate(probe, now_ms)
+                    probe = probe_thumbnail(full_image, self.config.probe_width)
+                    self.probe_count += 1
+                    now_ms = self.clock.now_ms()
+                    if self._consume_rebaseline(probe, now_ms):
+                        continue
+                    reasons = self.decider.evaluate(probe, now_ms)
                 if not reasons:
                     continue
                 if self.config.settle_ms > 0:
                     if not self._wait_while_running(self.config.settle_ms / 1000.0):
                         continue
                 with self._capture_lock:
-                    if self.stop_event.is_set() or not self.running_event.is_set():
+                    if self.stop_event.is_set() or not self.running_event.is_set() or not self._auto_active():
                         continue
                     settled = self.capture()
                     settled_probe = probe_thumbnail(settled, self.config.probe_width)
@@ -156,4 +199,7 @@ class ScreenWorker(threading.Thread):
             frame_hash = phash(probe)
             record = self.saver(image, ts, "manual", ["manual"], probe, diff, frame_hash)
             self.decider.mark_saved(probe, ts)
+            with self._state_lock:
+                self._rebaseline_pending = False
+                self._rebaseline_at_ms = None
             return record

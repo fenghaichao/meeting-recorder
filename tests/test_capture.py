@@ -73,6 +73,8 @@ class FakeScreen:
         self.saver = kwargs["saver"]
         self.alive = False
         self.capture_calls = 0
+        self.auto_screenshot = bool(kwargs.get("auto_screenshot", True))
+        self.auto_screenshot_calls: list[bool] = []
 
     def start(self):
         self.alive = True
@@ -82,6 +84,10 @@ class FakeScreen:
 
     def is_alive(self):
         return self.alive
+
+    def set_auto_screenshot(self, enabled: bool) -> None:
+        self.auto_screenshot = bool(enabled)
+        self.auto_screenshot_calls.append(bool(enabled))
 
     def manual_capture(self):
         self.capture_calls += 1
@@ -164,6 +170,124 @@ def test_service_start_pause_resume_stop(tmp_path, monkeypatch):
     while not sub.empty():
         types.append(sub.get_nowait()["type"])
     assert "session.started" in types and "session.paused" in types and "session.resumed" in types and "session.stopped" in types
+
+
+def test_service_auto_screenshot_state_and_toggle(tmp_path, monkeypatch):
+    service, store, _, bus, _ = make_service(tmp_path, monkeypatch)
+    sub = bus.subscribe()
+    assert service.state()["auto_screenshot"] is False
+    with pytest.raises(ServiceError, match="当前没有正在进行的录制，无法切换自动截图"):
+        service.set_auto_screenshot(False)
+
+    service.start_recording(title="默认开启")
+    assert service.state()["auto_screenshot"] is True
+    worker = service._active.screen_worker
+    assert worker.auto_screenshot is True
+    while not sub.empty():
+        sub.get_nowait()
+
+    assert service.set_auto_screenshot(False) is False
+    assert service.state()["auto_screenshot"] is False
+    assert worker.auto_screenshot is False
+    events = []
+    while not sub.empty():
+        events.append(sub.get_nowait())
+    state_events = [event for event in events if event["type"] == "state"]
+    assert state_events and state_events[-1]["data"]["auto_screenshot"] is False
+
+    # 重复设置同一状态为幂等成功，不重复发布 state。
+    assert service.set_auto_screenshot(False) is False
+    assert sub.empty()
+
+    # 暂停中可切换，暂停/恢复不重置开关状态。
+    service.pause_recording()
+    assert service.state()["auto_screenshot"] is False
+    assert service.set_auto_screenshot(True) is True
+    assert service.state()["auto_screenshot"] is True
+    service.resume_recording()
+    assert service.state()["auto_screenshot"] is True
+    assert worker.auto_screenshot is True
+
+    # 停止后无活跃会话返回 false 且不可切换；下一场录制重新默认开启。
+    service.stop_recording()
+    assert service.state()["auto_screenshot"] is False
+    with pytest.raises(ServiceError):
+        service.set_auto_screenshot(True)
+    service.start_recording()
+    assert service.state()["auto_screenshot"] is True
+    assert service._active.screen_worker.auto_screenshot is True
+    service.stop_recording()
+
+
+def test_service_start_auto_screenshot_false_then_next_default_true(tmp_path, monkeypatch):
+    service, store, _, _, _ = make_service(tmp_path, monkeypatch)
+    service.start_recording(auto_screenshot=False)
+    assert service.state()["auto_screenshot"] is False
+    worker = service._active.screen_worker
+    assert worker.kwargs["auto_screenshot"] is False
+    assert worker.auto_screenshot is False
+    service.stop_recording()
+    assert service.state()["auto_screenshot"] is False
+    service.start_recording()
+    assert service.state()["auto_screenshot"] is True
+    assert service._active.screen_worker.auto_screenshot is True
+    service.stop_recording()
+
+
+def test_service_hotkeys_auto_screenshot_actions(tmp_path, monkeypatch):
+    service, store, _, bus, _ = make_service(tmp_path, monkeypatch, start_hotkeys=True)
+    worker = service._hotkey_worker
+    expected = {"start", "mark", "pause", "stop", "auto_screenshot_off", "auto_screenshot_on"}
+    assert worker.started is True
+    assert set(worker.bindings) >= expected
+    assert set(worker.callbacks) == expected
+    assert worker.bindings["auto_screenshot_off"] == "ctrl+alt+z"
+    assert worker.bindings["auto_screenshot_on"] == "ctrl+alt+x"
+
+    sub = bus.subscribe()
+    # 无活跃录制时两项自动截图快捷键静默 no-op。
+    worker.callbacks["auto_screenshot_off"]()
+    worker.callbacks["auto_screenshot_on"]()
+    assert service.state()["status"] == "idle"
+    while not sub.empty():
+        sub.get_nowait()
+
+    worker.callbacks["start"]()
+    assert service.state()["status"] == "recording"
+    assert service.state()["auto_screenshot"] is True
+    worker.callbacks["auto_screenshot_off"]()
+    assert service.state()["auto_screenshot"] is False
+    worker.callbacks["auto_screenshot_off"]()
+    assert service.state()["auto_screenshot"] is False
+    worker.callbacks["auto_screenshot_on"]()
+    assert service.state()["auto_screenshot"] is True
+    worker.callbacks["auto_screenshot_on"]()
+    assert service.state()["auto_screenshot"] is True
+
+    # 原有开始/暂停恢复/标记/停止快捷键继续工作。
+    worker.callbacks["pause"]()
+    assert service.state()["status"] == "paused"
+    worker.callbacks["pause"]()
+    assert service.state()["status"] == "recording"
+    worker.callbacks["mark"]()
+    sid = service.state()["active_session_id"]
+    assert store.read_jsonl(sid, "frames.jsonl")
+    worker.callbacks["stop"]()
+    assert service.state()["status"] == "stopped"
+    while not sub.empty():
+        sub.get_nowait()
+    worker.callbacks["auto_screenshot_off"]()
+    worker.callbacks["auto_screenshot_on"]()
+    remaining = []
+    while not sub.empty():
+        remaining.append(sub.get_nowait())
+    assert [event for event in remaining if event["type"] == "error"] == []
+
+    old = service._hotkey_worker
+    service.restart_hotkeys()
+    new = service._hotkey_worker
+    assert new is not old and old.stopped is True and new.started is True
+    assert set(new.callbacks) == expected
 
 
 def test_service_manual_mark_and_files(tmp_path, monkeypatch):
@@ -367,6 +491,140 @@ def test_manual_capture_skips_settle_and_pause_stops_auto(tmp_path):
     assert len(saved) == count
     stop.set()
     worker.join(2)
+    assert not worker.is_alive()
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def test_screen_worker_auto_screenshot_off_stops_probe_and_keeps_manual():
+    saved: list[dict] = []
+    lock = threading.Lock()
+
+    def saver(image, ts, source, reasons, probe, diff, frame_hash):
+        record = {"ts": ts, "source": source, "reasons": list(reasons)}
+        with lock:
+            saved.append(record)
+        return record
+
+    running = threading.Event()
+    stop = threading.Event()
+    running.set()
+    clock = FakeClock(0)
+    capture_calls = 0
+
+    def capture():
+        nonlocal capture_calls
+        capture_calls += 1
+        return Image.new("RGB", (320, 200), (250, 250, 250))
+
+    cfg = KeyframeConfig(probe_interval_ms=10, settle_ms=0, max_gap_s=60)
+    worker = ScreenWorker(clock=clock, running_event=running, stop_event=stop, config=cfg, saver=saver, capture=capture)
+    worker.start()
+    try:
+        assert _wait_until(lambda: worker.auto_saved_count >= 1)
+        assert worker.probe_count >= 1
+        worker.set_auto_screenshot(False)
+        time.sleep(0.05)
+        probes_at_off = worker.probe_count
+        calls_at_off = capture_calls
+        auto_saved_at_off = worker.auto_saved_count
+        clock.advance(120_000)
+        time.sleep(0.08)
+        assert worker.probe_count == probes_at_off
+        assert capture_calls == calls_at_off
+        assert worker.auto_saved_count == auto_saved_at_off
+        assert worker.is_alive()
+
+        record = worker.manual_capture()
+        assert record["source"] == "manual"
+        assert record["reasons"] == ["manual"]
+        assert capture_calls == calls_at_off + 1
+        with lock:
+            assert any(item["source"] == "manual" for item in saved)
+        time.sleep(0.05)
+        assert worker.probe_count == probes_at_off
+        assert worker.is_alive()
+    finally:
+        stop.set()
+        worker.join(2)
+    assert not worker.is_alive()
+
+
+def test_screen_worker_reenable_rebaselines_and_resumes_scene_and_max_gap():
+    saved: list[dict] = []
+    lock = threading.Lock()
+
+    def saver(image, ts, source, reasons, probe, diff, frame_hash):
+        record = {"ts": ts, "source": source, "reasons": list(reasons)}
+        with lock:
+            saved.append(record)
+        return record
+
+    running = threading.Event()
+    stop = threading.Event()
+    running.set()
+    clock = FakeClock(0)
+    current = [Image.new("RGB", (320, 200), (245, 242, 232))]
+
+    def capture():
+        return current[0].copy()
+
+    cfg = KeyframeConfig(probe_interval_ms=10, settle_ms=0, max_gap_s=60, scene_threshold=0.15, phash_threshold=5)
+    worker = ScreenWorker(
+        clock=clock,
+        running_event=running,
+        stop_event=stop,
+        config=cfg,
+        saver=saver,
+        capture=capture,
+        auto_screenshot=True,
+    )
+    worker.start()
+    try:
+        assert _wait_until(lambda: worker.auto_saved_count == 1)
+        with lock:
+            assert saved[0]["reasons"] == ["first"]
+
+        worker.set_auto_screenshot(False)
+        time.sleep(0.05)
+        probes_at_off = worker.probe_count
+        clock.advance(70_000)
+        time.sleep(0.08)
+        assert worker.auto_saved_count == 1
+        assert worker.probe_count == probes_at_off
+
+        # 关闭期间累计的时间超过 max_gap，重新开启后不得立刻误存一帧。
+        worker.set_auto_screenshot(True)
+        assert _wait_until(lambda: worker.decider.last_kept_at_ms == 70_000)
+        probes_after_enable = worker.probe_count
+        assert _wait_until(lambda: worker.probe_count >= probes_after_enable + 2)
+        assert worker.auto_saved_count == 1
+
+        # 开启后画面变化恢复 scene 判定。
+        current[0] = Image.new("RGB", (320, 200), (20, 120, 90))
+        assert _wait_until(lambda: worker.auto_saved_count >= 2)
+        with lock:
+            latest = saved[-1]
+        assert latest["source"] == "auto"
+        assert "scene" in latest["reasons"]
+
+        # 画面稳定后，开启期间重新计时的 max_gap 触发留帧。
+        last_ts = latest["ts"]
+        clock.advance(last_ts + 60_000 - clock.now_ms())
+        assert _wait_until(lambda: worker.auto_saved_count >= 3)
+        with lock:
+            latest = saved[-1]
+        assert "max_gap" in latest["reasons"]
+    finally:
+        stop.set()
+        worker.join(2)
     assert not worker.is_alive()
 
 

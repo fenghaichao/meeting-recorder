@@ -1204,6 +1204,60 @@ code, kbd, pre {
   letter-spacing: 0.04em;
 }
 
+.hero-auto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 6px 11px 6px 9px;
+  border-radius: 11px;
+  border: 1px solid rgba(246, 239, 225, 0.16);
+  background: rgba(8, 28, 24, 0.22);
+  color: rgba(246, 239, 225, 0.85);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.hero-auto-toggle:hover {
+  border-color: rgba(246, 239, 225, 0.32);
+  background: rgba(8, 28, 24, 0.34);
+}
+.hero-auto-toggle-input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: #eb8557;
+  cursor: pointer;
+}
+.hero-auto-toggle-input:focus-visible {
+  outline: 2px solid #ffd0b3;
+  outline-offset: 2px;
+}
+.hero-auto-toggle-input:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.hero-auto-toggle-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.hero-auto-toggle-title {
+  font-weight: 600;
+  color: #f8f1e2;
+  letter-spacing: 0.02em;
+}
+.hero-auto-toggle-hint {
+  font-size: 10.5px;
+  color: rgba(246, 239, 225, 0.5);
+}
+.hero-auto-toggle[data-state="off"] .hero-auto-toggle-hint { color: #f3d9a7; }
+.hero-auto-toggle[data-state="pending"] .hero-auto-toggle-hint { color: #ffd0b3; }
+
 .hero-buttons {
   display: flex;
   flex-wrap: wrap;

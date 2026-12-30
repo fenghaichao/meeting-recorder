@@ -58,6 +58,8 @@ class Screen:
         self.clock = kwargs["clock"]
         self.saver = kwargs["saver"]
         self.alive = False
+        self.auto_screenshot = bool(kwargs.get("auto_screenshot", True))
+        self.auto_screenshot_calls: list[bool] = []
 
     def start(self):
         self.alive = True
@@ -67,6 +69,10 @@ class Screen:
 
     def is_alive(self):
         return self.alive
+
+    def set_auto_screenshot(self, enabled: bool) -> None:
+        self.auto_screenshot = bool(enabled)
+        self.auto_screenshot_calls.append(bool(enabled))
 
     def manual_capture(self):
         image = Image.new("RGB", (64, 40), (10, 40, 80))
@@ -178,6 +184,56 @@ def test_recording_lifecycle_api(app_env):
     assert client.delete(f"/api/sessions/{sid}").json() == {"ok": True}
     assert client.get(f"/api/sessions/{sid}").status_code == 404
     assert client.get("/api/sessions/no-such-session").status_code == 404
+
+
+def test_auto_screenshot_toggle_api(app_env):
+    client, service, store, config, clocks, bus = app_env
+    assert client.get("/api/state").json()["auto_screenshot"] is False
+    idle = client.post("/api/record/auto-screenshot", json={"enabled": False})
+    assert idle.status_code == 409
+    assert "自动截图" in idle.json()["detail"]
+
+    assert client.post("/api/record/start", json={}).status_code == 200
+    assert client.get("/api/state").json()["auto_screenshot"] is True
+    toggled = client.post("/api/record/auto-screenshot", json={"enabled": False})
+    assert toggled.status_code == 200
+    assert toggled.json() == {"ok": True, "auto_screenshot": False}
+    assert client.get("/api/state").json()["auto_screenshot"] is False
+    assert service._active.screen_worker.auto_screenshot is False
+    # 幂等重复设置。
+    again = client.post("/api/record/auto-screenshot", json={"enabled": False})
+    assert again.status_code == 200
+    assert again.json() == {"ok": True, "auto_screenshot": False}
+
+    # 暂停中仍可切换。
+    assert client.post("/api/record/pause").json()["status"] == "paused"
+    assert client.get("/api/state").json()["auto_screenshot"] is False
+    assert client.post("/api/record/auto-screenshot", json={"enabled": True}).json() == {
+        "ok": True,
+        "auto_screenshot": True,
+    }
+    assert client.get("/api/state").json()["auto_screenshot"] is True
+    assert client.post("/api/record/resume").json()["status"] == "recording"
+    assert client.get("/api/state").json()["auto_screenshot"] is True
+
+    assert client.post("/api/record/stop").json()["status"] == "stopped"
+    assert client.get("/api/state").json()["auto_screenshot"] is False
+    assert client.post("/api/record/auto-screenshot", json={"enabled": True}).status_code == 409
+
+
+def test_start_recording_accepts_auto_screenshot_false(app_env):
+    client, service, store, config, clocks, bus = app_env
+    started = client.post("/api/record/start", json={"title": "关闭自动截图", "auto_screenshot": False})
+    assert started.status_code == 200
+    assert client.get("/api/state").json()["auto_screenshot"] is False
+    assert service._active.screen_worker.auto_screenshot is False
+    assert client.post("/api/record/stop").json()["status"] == "stopped"
+
+    # 下一次录制不传 auto_screenshot 时恢复默认开启。
+    assert client.post("/api/record/start", json={}).status_code == 200
+    assert client.get("/api/state").json()["auto_screenshot"] is True
+    assert client.post("/api/record/auto-screenshot", json={"enabled": False}).status_code == 200
+    assert client.get("/api/state").json()["auto_screenshot"] is False
 
 
 def test_reports_and_media_routes(app_env):

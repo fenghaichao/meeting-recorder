@@ -26,8 +26,17 @@ WM_CONTEXTMENU = 0x007B
 ID_OPEN = 1
 ID_EXIT = 2
 ID_IMPORT = 3
+ID_AUTO_SCREENSHOT_OFF = 4
+ID_AUTO_SCREENSHOT_ON = 5
 TRAY_UID = 1
 TRAY_TIP = "mrec 会议记录器 · 双击打开控制台"
+
+MF_STRING = 0x0000
+MF_GRAYED = 0x0001
+MF_SEPARATOR = 0x0800
+
+MENU_LABEL_AUTO_SCREENSHOT_OFF = "停止自动截图"
+MENU_LABEL_AUTO_SCREENSHOT_ON = "开启自动截图"
 
 
 def icon_path() -> Path:
@@ -78,14 +87,73 @@ def request_import(url: str, path: str, *, timeout: float = 15.0) -> dict[str, A
     return data if isinstance(data, dict) else {}
 
 
+def request_state(url: str, *, timeout: float = 1.0) -> dict[str, Any]:
+    """读取本机服务 /api/state 的实时状态。"""
+    with urlopen(f"{url.rstrip('/')}/api/state", timeout=timeout) as response:
+        data = json.load(response)
+    if not isinstance(data, dict):
+        raise ValueError("状态响应格式不正确")
+    return data
+
+
+def request_auto_screenshot(url: str, enabled: bool, *, timeout: float = 5.0) -> dict[str, Any]:
+    """调用本机服务切换当前录制的自动截图开关。"""
+    payload = json.dumps({"enabled": bool(enabled)}).encode("utf-8")
+    request = Request(
+        f"{url.rstrip('/')}/api/record/auto-screenshot",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        data = json.load(response)
+    return data if isinstance(data, dict) else {}
+
+
 def is_mrec_running(url: str, *, timeout: float = 0.6) -> bool:
     """通过本地健康接口判断同一个 mrec 是否已经在常驻运行。"""
     try:
-        with urlopen(f"{url}/api/state", timeout=timeout) as response:
-            data = json.load(response)
+        data = request_state(url, timeout=timeout)
     except (OSError, ValueError):
         return False
-    return isinstance(data, dict) and {"status", "elapsed_ms"} <= data.keys()
+    return {"status", "elapsed_ms"} <= data.keys()
+
+
+def auto_screenshot_menu_enabled(state: dict[str, Any] | None) -> tuple[bool, bool]:
+    """返回 (停止自动截图可用, 开启自动截图可用)。"""
+    if not isinstance(state, dict):
+        return False, False
+    status = str(state.get("status") or "")
+    if not state.get("active_session_id") or status not in {"recording", "paused"}:
+        return False, False
+    enabled = state.get("auto_screenshot")
+    if enabled is True:
+        return True, False
+    if enabled is False:
+        return False, True
+    return False, False
+
+
+def build_menu_entries(state: dict[str, Any] | None) -> list[tuple[int, int, str | None]]:
+    """根据 /api/state 生成托盘右键菜单条目：(Win32 flags, 命令 ID, 文案)。"""
+    off_enabled, on_enabled = auto_screenshot_menu_enabled(state)
+    return [
+        (MF_STRING, ID_OPEN, "打开 mrec 控制台"),
+        (MF_STRING, ID_IMPORT, "导入已有视频…"),
+        (MF_SEPARATOR, 0, None),
+        (
+            MF_STRING | (0 if off_enabled else MF_GRAYED),
+            ID_AUTO_SCREENSHOT_OFF,
+            MENU_LABEL_AUTO_SCREENSHOT_OFF,
+        ),
+        (
+            MF_STRING | (0 if on_enabled else MF_GRAYED),
+            ID_AUTO_SCREENSHOT_ON,
+            MENU_LABEL_AUTO_SCREENSHOT_ON,
+        ),
+        (MF_SEPARATOR, 0, None),
+        (MF_STRING, ID_EXIT, "退出 mrec"),
+    ]
 
 
 if IS_WINDOWS:
@@ -302,8 +370,26 @@ class TrayApplication:
             self.activate()
         elif command == ID_IMPORT:
             self.import_video()
+        elif command == ID_AUTO_SCREENSHOT_OFF:
+            self.set_auto_screenshot(False)
+        elif command == ID_AUTO_SCREENSHOT_ON:
+            self.set_auto_screenshot(True)
         elif command == ID_EXIT:
             self.request_exit()
+
+    def _menu_entries(self) -> list[tuple[int, int, str | None]]:
+        try:
+            state = request_state(self.url)
+        except Exception:
+            state = None
+        return build_menu_entries(state)
+
+    def set_auto_screenshot(self, enabled: bool) -> None:
+        """切换自动截图；失败时用错误对话框提示。"""
+        try:
+            request_auto_screenshot(self.url, bool(enabled))
+        except Exception as exc:
+            show_error_dialog(f"切换自动截图失败：{exc}")
 
     def import_video(self) -> None:
         """选择视频文件并开始导入，完成后打开对应会话页面。"""
@@ -349,10 +435,8 @@ class TrayApplication:
         try:
             if not menu:
                 return
-            _user32.AppendMenuW(menu, 0x0000, ID_OPEN, "打开 mrec 控制台")
-            _user32.AppendMenuW(menu, 0x0000, ID_IMPORT, "导入已有视频…")
-            _user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
-            _user32.AppendMenuW(menu, 0x0000, ID_EXIT, "退出 mrec")
+            for flags, item_id, label in self._menu_entries():
+                _user32.AppendMenuW(menu, flags, item_id, label)
             point = wintypes.POINT()
             _user32.GetCursorPos(ctypes.byref(point))
             _user32.SetForegroundWindow(hwnd)
