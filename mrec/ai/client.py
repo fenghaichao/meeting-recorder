@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -31,16 +32,21 @@ _TRANSCRIBE_PROTOCOLS = {"openai", "minimax_asr", "minimax_speech_to_text"}
 _MAX_RETRY_AFTER_S = 30.0
 
 
+_VERSIONED_PATH_RE = re.compile(r"/v\d+$")
+
+
 def build_endpoint(base_url: str, suffix: str) -> str:
     """把 base_url 与 API 子路径拼接为完整 URL。
 
-    末尾斜杠会被忽略；路径已经以 ``/v1`` 结尾时直接追加子路径，否则
-    在中间补上 ``/v1``。例如::
+    末尾斜杠会被忽略；路径已经带版本段（``/v1``、``/v3``、``/v4`` 等）时
+    直接追加子路径，否则在中间补上 ``/v1``。例如::
 
         build_endpoint("https://api.deepseek.com", "chat/completions")
         -> "https://api.deepseek.com/v1/chat/completions"
         build_endpoint("https://api.minimax.cn/v1/", "speech_to_text")
         -> "https://api.minimax.cn/v1/speech_to_text"
+        build_endpoint("https://open.bigmodel.cn/api/paas/v4", "chat/completions")
+        -> "https://open.bigmodel.cn/api/paas/v4/chat/completions"
     """
 
     base = (base_url or "").strip().rstrip("/")
@@ -49,7 +55,8 @@ def build_endpoint(base_url: str, suffix: str) -> str:
         raise AIError("AI 服务 base_url 不能为空", retryable=False)
     parts = urlsplit(base)
     path = parts.path.rstrip("/")
-    full_path = f"{path}/{suffix}" if path.endswith("/v1") else f"{path}/v1/{suffix}"
+    versioned = bool(_VERSIONED_PATH_RE.search(path))
+    full_path = f"{path}/{suffix}" if versioned else f"{path}/v1/{suffix}"
     return urlunsplit((parts.scheme, parts.netloc, full_path, parts.query, ""))
 
 

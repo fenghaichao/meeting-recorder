@@ -29,6 +29,8 @@ ai:
   # 四个角色可独立配置服务商、协议、端点、模型和密钥。
   # 截至 2026-12 核实：DeepSeek 官方未发现公开独立 ASR 接口；
   # MiniMax ASR 使用专用 /speech_to_text 协议，不是 OpenAI /audio/transcriptions。
+  # 控制台「设置」页以角色页签 + 服务商/模型下拉呈现同一份配置，
+  # 下拉目录见 mrec/core/model_catalog.py；切换服务商会自动写入端点与该角色的最低档模型。
   asr:
     provider: minimax_cn
     protocol: minimax_asr        # openai | minimax_asr | minimax_speech_to_text

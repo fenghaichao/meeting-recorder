@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 
 import httpx
 
+from ..core.model_catalog import auth_failure_hint
 from .client import AIError, OpenAICompatibleClient
 
 
@@ -43,10 +44,10 @@ def test_role_connection(
 
     started = time.perf_counter()
     client: OpenAICompatibleClient | None = None
+    probe_cfg: dict[str, Any] = dict(cfg) if isinstance(cfg, Mapping) else {}
     try:
         if not isinstance(cfg, Mapping):
             raise AIError("角色配置必须是映射", retryable=False)
-        probe_cfg = dict(cfg)
         probe_cfg["max_retries"] = 0
         # 连接测试只发 0.5 秒静音且不传 spk，不需要整段分离的 3600 秒超时兜底。
         probe_cfg.pop("diarize_mixed", None)
@@ -85,7 +86,16 @@ def test_role_connection(
         return {"ok": True, "message": message, "latency_ms": latency_ms}
     except AIError as exc:
         latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-        return {"ok": False, "message": str(exc), "latency_ms": latency_ms}
+        result: dict[str, Any] = {"ok": False, "message": str(exc), "latency_ms": latency_ms}
+        if exc.status in (401, 403):
+            hint = auth_failure_hint(
+                str(probe_cfg.get("provider") or ""),
+                model=str(probe_cfg.get("model") or ""),
+                api_key=str(probe_cfg.get("api_key") or ""),
+            )
+            if hint:
+                result["hint"] = hint
+        return result
     except Exception as exc:  # 配置页测试接口永不因测试请求本身返回 500
         latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
         message = f"连接测试失败：{exc}"

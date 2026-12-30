@@ -260,6 +260,19 @@ def test_config_api_masks_secret_and_validates(app_env):
     assert "sk-secret-value" not in config.path.read_text(encoding="utf-8")
 
 
+def test_model_catalog_route(app_env):
+    client, *_ = app_env
+    response = client.get("/api/model-catalog")
+    assert response.status_code == 200
+    payload = response.json()
+    assert [role["id"] for role in payload["roles"]] == ["asr", "ocr", "vision", "llm"]
+    providers = {item["id"]: item for item in payload["providers"]}
+    assert "deepseek" in providers and "minimax_cn" in providers
+    assert providers["minimax_cn"]["base_url"] == "https://api.minimax.cn/v1"
+    assert providers["minimax_cn"]["roles"]["asr"]["lowest_model"] == "asr-1.0"
+    assert providers["deepseek"]["roles"]["llm"]["lowest_model"] == "deepseek-flash"
+
+
 def test_config_connection_test_route(app_env, monkeypatch):
     client, *_ = app_env
     import mrec.ai as ai_pkg

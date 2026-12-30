@@ -570,7 +570,7 @@
     return { name: 'notfound', id: null };
   }
 
-  const PAGE_TITLES = { dashboard: '主控台', history: '历史会话', detail: '会议详情', config: '模型配置', notfound: '页面不存在' };
+  const PAGE_TITLES = { dashboard: '主控台', history: '历史会话', detail: '会议详情', config: '设置', notfound: '页面不存在' };
 
   function updateNavAndTitle() {
     const route = state.route;
@@ -1202,7 +1202,7 @@
     if (!s.config_ready) {
       notices.push(el('div', { class: 'hero-notice hero-notice-warn' },
         icon('info'),
-        el('span', {}, 'AI 配置尚未完整（至少需要 ASR 与纪要 LLM）。录制与保存不受影响，会后处理前请先完成 ', el('a', { href: '#/config', text: '模型配置' }), '。'),
+        el('span', {}, 'AI 配置尚未完整（至少需要 ASR 与纪要 LLM）。录制与保存不受影响，会后处理前请先完成 ', el('a', { href: '#/config', text: '设置' }), '。'),
       ));
     }
     if (s.status === 'interrupted' && sess && sess.id) {
@@ -2484,9 +2484,9 @@
     if (!meta) return '';
     if (meta.status === 'recording' || meta.status === 'paused') return '录制或暂停期间不能开始 AI 处理，请先回到主控台停止并保存。';
     if (processingOtherSession(meta.id)) return '另一场会话正在 AI 处理中，请等待它完成后再开始。';
-    if (meta.status === 'processing') return 'AI 处理在后台进行中，只会调用你在「模型配置」里启用的服务商。可以离开本页，处理不会中断。';
-    if (!state.apiState.config_ready) return 'AI 配置尚未完整，请先前往「模型配置」补全必填项，再开始 AI 处理。';
-    return '开始 / 继续 AI 处理仅会调用你在「模型配置」中已配置的 AI 服务（ASR、OCR、视觉理解、纪要 LLM），不会上传到其他位置。';
+    if (meta.status === 'processing') return 'AI 处理在后台进行中，只会调用你在「设置」里启用的服务商。可以离开本页，处理不会中断。';
+    if (!state.apiState.config_ready) return 'AI 配置尚未完整，请先前往「设置」补全必填项，再开始 AI 处理。';
+    return '开始 / 继续 AI 处理仅会调用你在「设置」中已配置的 AI 服务（ASR、OCR、视觉理解、纪要 LLM），不会上传到其他位置。';
   }
 
   function renderDetailHeader() {
@@ -2508,7 +2508,7 @@
       hint.appendChild(document.createTextNode(detailProcessHint(meta)));
       if (!state.apiState.config_ready && ['stopped', 'failed', 'interrupted', 'done'].includes(meta.status)) {
         hint.appendChild(document.createTextNode(' '));
-        hint.appendChild(el('a', { href: '#/config', text: '前往模型配置 →' }));
+        hint.appendChild(el('a', { href: '#/config', text: '前往设置 →' }));
       }
     }
     const errorSlot = $('#detail-error-slot');
@@ -2986,7 +2986,7 @@
     const iconName = statusNorm === 'done' ? 'check' : statusNorm === 'failed' ? 'alert' : statusNorm === 'processing' ? 'sparkles' : 'clock';
     const title = !p ? '尚未开始 AI 处理' : statusNorm === 'processing' ? 'AI 处理进行中' : statusNorm === 'done' ? 'AI 处理已完成' : statusNorm === 'failed' ? 'AI 处理失败' : statusNorm === 'skipped' ? 'AI 处理已跳过' : 'AI 处理状态';
     const message = !p
-      ? '停止录制后，点击上方「开始 AI 处理」。只会调用你在「模型配置」中已配置的服务商。'
+      ? '停止录制后，点击上方「开始 AI 处理」。只会调用你在「设置」中已配置的服务商。'
       : String(p.message || p.error || pipelineSummaryText(p));
     const progress = p ? clampPercent(p.progress) : 0;
     const stageKey = p && p.stage ? String(p.stage) : '';
@@ -3145,6 +3145,10 @@
     ['all', '全部截图（all）'],
     ['none', '不调用视觉理解（none）'],
   ];
+  // 模型目录：由后端 /api/model-catalog 提供，用于服务商与模型的下拉选择。
+  const MODEL_CATALOG = { data: null, error: '', loaded: false };
+  const CUSTOM_PROVIDER_VALUE = 'custom';
+  const CUSTOM_MODEL_VALUE = '__custom__';
   const HOTKEY_FIELDS = [
     ['start', '开始录制', 'ctrl+alt+r'],
     ['mark', '手动标记', 'ctrl+alt+k'],
@@ -3157,11 +3161,73 @@
     saving: {},
     results: {},
     captureResult: null,
+    activeRole: 'llm',
     devices: { loaded: false, loading: false, data: null, error: '' },
     deviceTesting: {},
     deviceResults: {},
     deviceUi: {},
   };
+
+  function catalogProviders() {
+    const data = MODEL_CATALOG.data;
+    return data && Array.isArray(data.providers) ? data.providers : [];
+  }
+
+  function catalogProvider(providerId) {
+    if (!providerId) return null;
+    return catalogProviders().find((provider) => provider.id === providerId) || null;
+  }
+
+  function catalogRoleEntry(providerId, role) {
+    const provider = catalogProvider(providerId);
+    if (!provider || !provider.roles) return null;
+    return provider.roles[role] || null;
+  }
+
+  function catalogModelLabel(model) {
+    const parts = [model.id];
+    if (model.tier_label) parts.push(model.tier_label);
+    if (model.verified === false) parts.push('未核实');
+    if (model.note) parts.push(model.note);
+    return parts.join(' · ');
+  }
+
+  function fillSelect(select, choices, current) {
+    clear(select);
+    const seen = new Set();
+    for (const choice of choices) {
+      select.appendChild(el('option', { value: choice[0], text: choice[1] }));
+      seen.add(choice[0]);
+    }
+    const currentValue = configValue(current);
+    if (currentValue && !seen.has(currentValue)) {
+      select.appendChild(el('option', { value: currentValue, text: `${currentValue}（当前配置）` }));
+    }
+    select.value = currentValue || (choices.length ? choices[0][0] : '');
+    return select;
+  }
+
+  function resolveProviderValue(panel) {
+    const select = $('[data-field="provider"]', panel);
+    if (!select) return '';
+    const value = String(select.value || '').trim();
+    if (value === CUSTOM_PROVIDER_VALUE) {
+      const custom = $('[data-field="provider_custom"]', panel);
+      return custom ? String(custom.value || '').trim() : '';
+    }
+    return value;
+  }
+
+  function resolveModelValue(panel) {
+    const select = $('[data-field="model"]', panel);
+    if (!select) return '';
+    const value = String(select.value || '').trim();
+    if (value === CUSTOM_MODEL_VALUE) {
+      const custom = $('[data-field="model_custom"]', panel);
+      return custom ? String(custom.value || '').trim() : '';
+    }
+    return value;
+  }
 
   function configValue(value, fallback = '') {
     if (value === null || value === undefined) return fallback;
@@ -3288,6 +3354,9 @@
     if (result.strong && result.message) body.appendChild(document.createTextNode(' '));
     if (result.message) body.appendChild(document.createTextNode(String(result.message)));
     node.appendChild(body);
+    if (result.hint) {
+      node.appendChild(el('p', { class: 'result-hint', text: String(result.hint) }));
+    }
   }
 
   function setRoleResult(role, result) {
@@ -3314,7 +3383,7 @@
     return { tone: 'error', strong, message };
   }
 
-  function buildKeyField(role, cfg) {
+  function buildKeyField(role, cfg, options = {}) {
     const keySet = Boolean(cfg && cfg.api_key_set);
     const source = cfg && cfg.api_key_source ? String(cfg.api_key_source) : 'none';
     const envName = cfg && cfg.api_key_env ? String(cfg.api_key_env) : '';
@@ -3390,6 +3459,8 @@
       el('label', { for: inputId, text: 'API Key' }),
       ...children,
       el('p', { class: 'field-hint', text: '密钥只写入本机配置，页面不会回显已保存的值；环境变量引用的密钥请在环境中管理。' }),
+      options.envHintNode || null,
+      options.keyHintNode || null,
     );
   }
 
@@ -3404,45 +3475,207 @@
     return node;
   }
 
-  function buildRoleCard(role, cfg) {
+  function buildModelPicker(role, cfg) {
+    const safeCfg = cfg && typeof cfg === 'object' ? cfg : {};
+    const prefix = `cfg-${role}`;
+    const currentProvider = configValue(safeCfg.provider);
+    const currentModel = configValue(safeCfg.model);
+    const currentBaseUrl = configValue(safeCfg.base_url);
+
+    const providerSelect = el('select', {
+      class: 'select', id: `${prefix}-provider`, dataset: { field: 'provider' },
+      on: { change: clearInvalidOnInput },
+    });
+    const providerCustomInput = el('input', {
+      class: 'input', id: `${prefix}-provider-custom`, type: 'text', value: '',
+      dataset: { field: 'provider_custom' },
+      attrs: { placeholder: '例如 openai、my-gateway', autocomplete: 'off', spellcheck: 'false' },
+      on: { input: clearInvalidOnInput },
+    });
+    const providerCustomWrap = el('div', { class: 'ai-sub-field' },
+      el('label', { class: 'ai-sub-label', for: `${prefix}-provider-custom`, text: '自定义服务商标识' }),
+      providerCustomInput,
+    );
+    const providerHint = el('p', { class: 'field-hint', id: `${prefix}-provider-hint` });
+
+    const modelSelect = el('select', {
+      class: 'select', id: `${prefix}-model`, dataset: { field: 'model' },
+      on: { change: clearInvalidOnInput },
+    });
+    const modelCustomInput = el('input', {
+      class: 'input', id: `${prefix}-model-custom`, type: 'text', value: '',
+      dataset: { field: 'model_custom' },
+      attrs: { placeholder: '填写服务商提供的模型或部署名', autocomplete: 'off', spellcheck: 'false' },
+      on: { input: clearInvalidOnInput },
+    });
+    const modelCustomWrap = el('div', { class: 'ai-sub-field' },
+      el('label', { class: 'ai-sub-label', for: `${prefix}-model-custom`, text: '自定义模型 ID' }),
+      modelCustomInput,
+    );
+
+    const baseUrlInput = el('input', {
+      class: 'input', id: `${prefix}-base_url`, type: 'url', value: currentBaseUrl,
+      dataset: { field: 'base_url' },
+      attrs: { placeholder: 'https://…', autocomplete: 'off', spellcheck: 'false' },
+      on: { input: clearInvalidOnInput },
+    });
+    const protocolSelect = el('select', {
+      class: 'select', id: `${prefix}-protocol`, dataset: { field: 'protocol' },
+      on: { change: clearInvalidOnInput },
+    });
+    const protocolChoices = ROLE_PROTOCOLS[role] || [['openai', 'OpenAI 兼容（openai）']];
+    fillSelect(protocolSelect, protocolChoices, configValue(safeCfg.protocol) || 'openai');
+
+    const providerChoices = [];
+    for (const provider of catalogProviders()) {
+      if (provider.roles && provider.roles[role]) providerChoices.push([provider.id, provider.label]);
+    }
+    if (currentProvider && !providerChoices.some((choice) => choice[0] === currentProvider)) {
+      providerChoices.push([currentProvider, `${currentProvider}（当前配置）`]);
+    }
+    providerChoices.push([CUSTOM_PROVIDER_VALUE, '自定义（OpenAI 兼容）']);
+    fillSelect(providerSelect, providerChoices, currentProvider || CUSTOM_PROVIDER_VALUE);
+
+    const envHint = el('p', { class: 'field-hint ai-env-hint', id: `${prefix}-key-env-hint` });
+    const keyHint = el('p', { class: 'field-hint ai-key-hint', id: `${prefix}-key-hint` });
+
+    function modelChoicesFor(providerId) {
+      const entry = catalogRoleEntry(providerId, role);
+      if (!entry || !Array.isArray(entry.models) || !entry.models.length) return [];
+      return entry.models.map((model) => [model.id, catalogModelLabel(model)]);
+    }
+
+    function showCustomModel(visible) {
+      if (visible) modelCustomWrap.classList.add('is-visible');
+      else modelCustomWrap.classList.remove('is-visible');
+    }
+
+    function updateProviderHint(providerId) {
+      const provider = catalogProvider(providerId);
+      if (!provider) {
+        providerHint.textContent = '自定义模式：协议、端点与模型都由你填写，目录不会自动接管。';
+        envHint.textContent = '';
+        keyHint.textContent = '';
+        return;
+      }
+      const entry = catalogRoleEntry(providerId, role);
+      const note = entry && entry.note ? entry.note : '';
+      providerHint.textContent = note ? `${provider.label}：${note}` : `${provider.label} 的官方端点与模型列表。`;
+      envHint.textContent = provider.api_key_env
+        ? `推荐环境变量：${provider.api_key_env}（密钥只写入本机，页面不会回显已保存的值）。`
+        : '';
+      const surfaces = Array.isArray(provider.key_surfaces) ? provider.key_surfaces : [];
+      if (surfaces.length > 1) {
+        const lines = surfaces.map((surface) => {
+          const prefix = surface.key_prefix ? `前缀 ${surface.key_prefix}` : '';
+          const models = Array.isArray(surface.model_ids) && surface.model_ids.length
+            ? `可用模型 ${surface.model_ids.join('、')}` : '';
+          return `${surface.label}（${prefix}${models ? ' · ' + models : ''}）→ ${surface.console_url}`;
+        });
+        keyHint.textContent = `该服务商的密钥分属不同计费面，不能混用：${lines.join('；')}。`;
+      } else if (surfaces.length === 1) {
+        const surface = surfaces[0];
+        keyHint.textContent = `密钥类型：${surface.label}${surface.key_prefix ? `（前缀 ${surface.key_prefix}）` : ''}，申请地址 ${surface.console_url}。`;
+      } else {
+        keyHint.textContent = '';
+      }
+    }
+
+    function applyProvider(providerId, mode) {
+      const provider = catalogProvider(providerId);
+      const entry = catalogRoleEntry(providerId, role);
+      const choices = modelChoicesFor(providerId);
+      choices.push([CUSTOM_MODEL_VALUE, '自定义模型…']);
+      if (mode === 'change') {
+        if (provider) baseUrlInput.value = provider.base_url;
+        if (entry && protocolChoices.some((choice) => choice[0] === entry.protocol)) {
+          protocolSelect.value = entry.protocol;
+        } else if (protocolChoices.some((choice) => choice[0] === 'openai')) {
+          protocolSelect.value = 'openai';
+        }
+        const lowest = entry && entry.lowest_model ? entry.lowest_model : '';
+        fillSelect(modelSelect, choices, lowest);
+        modelCustomInput.value = '';
+        showCustomModel(String(modelSelect.value || '') === CUSTOM_MODEL_VALUE);
+      } else {
+        const wanted = currentModel || (entry && entry.lowest_model ? entry.lowest_model : '');
+        fillSelect(modelSelect, choices, wanted);
+        if (String(modelSelect.value || '') === CUSTOM_MODEL_VALUE) {
+          modelCustomInput.value = currentModel;
+          showCustomModel(true);
+        } else {
+          showCustomModel(false);
+        }
+        if (!currentBaseUrl && provider) baseUrlInput.value = provider.base_url;
+        if (entry && protocolChoices.some((choice) => choice[0] === entry.protocol)
+          && !protocolChoices.some((choice) => choice[0] === protocolSelect.value)) {
+          protocolSelect.value = entry.protocol;
+        }
+      }
+      updateProviderHint(providerId);
+    }
+
+    providerSelect.addEventListener('change', () => {
+      const value = String(providerSelect.value || '');
+      if (value === CUSTOM_PROVIDER_VALUE) {
+        providerCustomWrap.classList.add('is-visible');
+      } else {
+        providerCustomWrap.classList.remove('is-visible');
+      }
+      applyProvider(value, 'change');
+    });
+    modelSelect.addEventListener('change', () => {
+      showCustomModel(String(modelSelect.value || '') === CUSTOM_MODEL_VALUE);
+    });
+
+    applyProvider(String(providerSelect.value || ''), 'init');
+    if (String(providerSelect.value || '') === CUSTOM_PROVIDER_VALUE) {
+      providerCustomWrap.classList.add('is-visible');
+      providerCustomInput.value = currentProvider;
+    }
+
+    return {
+      providerField: el('div', { class: 'field' },
+        el('label', { for: `${prefix}-provider`, text: '服务商 Provider' }),
+        providerSelect,
+        providerCustomWrap,
+        providerHint,
+      ),
+      modelField: el('div', { class: 'field' },
+        el('label', { for: `${prefix}-model`, text: '模型 Model' }),
+        modelSelect,
+        modelCustomWrap,
+        el('p', { class: 'field-hint', text: '按档位排序：最低档成本最低，旗舰档效果最好；标注「未核实」的条目请以服务商文档为准。' }),
+      ),
+      baseUrlInput,
+      protocolSelect,
+      envHint,
+      keyHint,
+    };
+  }
+
+  function buildRolePanel(role, cfg) {
     const meta = ROLE_META[role] || { name: role, en: role.toUpperCase(), icon: 'settings', num: '00', desc: '' };
     const safeCfg = cfg && typeof cfg === 'object' ? cfg : {};
-    const card = el('article', {
-      class: 'role-card card', id: `role-${role}`, dataset: { role },
-      attrs: { 'aria-labelledby': `role-${role}-title` },
-    });
-    card.appendChild(el('div', { class: 'role-head' },
-      el('span', { class: 'role-mark' }, icon(meta.icon)),
-      el('div', { class: 'role-head-copy' },
-        el('div', { class: 'role-title-line' },
-          el('h2', { class: 'role-title', id: `role-${role}-title`, text: meta.name }),
-          el('span', { class: 'role-en', text: meta.en }),
-        ),
-        el('p', { class: 'role-desc', text: meta.desc }),
-      ),
-      el('span', { class: 'role-num', text: meta.num }),
-    ));
-    const grid = el('div', { class: 'form-grid' });
     const prefix = `cfg-${role}`;
+    const panel = el('section', {
+      class: 'ai-role-panel', id: `panel-${role}`, dataset: { role },
+      attrs: { role: 'tabpanel', 'aria-labelledby': `tab-${role}` },
+    });
+    const grid = el('div', { class: 'form-grid' });
     const addField = (options) => grid.appendChild(configField(options));
+    const picker = buildModelPicker(role, safeCfg);
+    grid.appendChild(picker.providerField);
+    grid.appendChild(picker.modelField);
     addField({
-      id: `${prefix}-provider`, label: '服务商标识 Provider',
-      control: configInput({ id: `${prefix}-provider`, field: 'provider', value: safeCfg.provider, placeholder: '例如 openai / deepseek / minimax_cn' }),
-      hint: '用于标记服务来源，可自由填写；实际请求由协议与地址决定。',
+      id: `${prefix}-base_url`, label: 'Base URL', spanClass: 'span-2',
+      control: picker.baseUrlInput,
+      hint: '服务商接口地址，需以 http:// 或 https:// 开头；选择服务商会自动填入官方端点，可按需修改。',
     });
     addField({
       id: `${prefix}-protocol`, label: '协议 Protocol',
-      control: configSelect({ id: `${prefix}-protocol`, field: 'protocol', value: safeCfg.protocol, choices: ROLE_PROTOCOLS[role] || [['openai', 'OpenAI 兼容（openai）']] }),
+      control: picker.protocolSelect,
       hint: role === 'asr' ? 'OpenAI 兼容转写接口，或 MiniMax 原生语音协议。' : '当前角色仅支持 OpenAI 兼容协议。',
-    });
-    addField({
-      id: `${prefix}-base_url`, label: 'Base URL', spanClass: 'span-2',
-      control: configInput({ id: `${prefix}-base_url`, field: 'base_url', value: safeCfg.base_url, type: 'url', placeholder: 'https://…' }),
-      hint: '服务商接口地址，需以 http:// 或 https:// 开头；具体路径与模型名以服务商文档为准。',
-    });
-    addField({
-      id: `${prefix}-model`, label: '模型 Model',
-      control: configInput({ id: `${prefix}-model`, field: 'model', value: safeCfg.model, placeholder: '填写服务商提供的模型或部署名' }),
     });
     if (role === 'asr') {
       addField({
@@ -3484,7 +3717,7 @@
         hint: '0–2；越低输出越稳定，纪要通常使用较低温度。',
       });
     }
-    grid.appendChild(buildKeyField(role, safeCfg));
+    grid.appendChild(buildKeyField(role, safeCfg, { envHintNode: picker.envHint, keyHintNode: picker.keyHint }));
     const timeoutMax = role === 'asr' ? 3600 : 900;
     addField({
       id: `${prefix}-timeout_s`, label: '超时时间（秒）',
@@ -3507,17 +3740,17 @@
       control: configInput({ id: `${prefix}-max_retries`, field: 'max_retries', value: safeCfg.max_retries, type: 'number', min: 0, max: 10, step: 1 }),
       hint: '0–10 次；仅对可重试的请求失败生效。',
     });
-    card.appendChild(grid);
+    panel.appendChild(grid);
 
     const testButton = el('button', {
       class: 'btn btn-ghost', type: 'button', dataset: { action: 'test-role' },
-      on: { click: () => testRoleConnection(role, card, testButton) },
+      on: { click: () => testRoleConnection(role, panel, testButton) },
     }, icon('radio'), '测试连接');
     const saveButton = el('button', {
       class: 'btn btn-primary', type: 'button', dataset: { action: 'save-role' },
-      on: { click: () => saveRoleConfig(role, card, saveButton) },
+      on: { click: () => saveRoleConfig(role, panel, saveButton) },
     }, icon('check'), `保存${meta.name}`);
-    card.appendChild(el('div', { class: 'role-foot' },
+    panel.appendChild(el('div', { class: 'role-foot' },
       el('div', { class: 'role-actions' },
         el('div', { class: 'role-actions-left' },
           testButton,
@@ -3527,6 +3760,56 @@
       ),
       buildRoleResult(role),
     ));
+    return panel;
+  }
+
+  function buildAiModelCard(cfg) {
+    const card = el('article', { class: 'ai-model-card card', id: 'ai-model-card' });
+    card.appendChild(el('div', { class: 'role-head' },
+      el('span', { class: 'role-mark' }, icon('sparkles')),
+      el('div', { class: 'role-head-copy' },
+        el('div', { class: 'role-title-line' },
+          el('h2', { class: 'role-title', text: 'AI 服务与模型' }),
+          el('span', { class: 'role-en', text: 'MODELS' }),
+        ),
+        el('p', { class: 'role-desc', text: '四个角色共用一份配置：先选服务商，再选该服务商提供的模型；切换服务商会自动带上官方端点与该角色的最低档模型。' }),
+      ),
+      el('span', { class: 'role-num', text: 'AI' }),
+    ));
+    const tabs = el('div', { class: 'ai-role-tabs', attrs: { role: 'tablist', 'aria-label': 'AI 角色' } });
+    const body = el('div', { class: 'ai-role-body' });
+    const panels = {};
+    const activeRole = ROLE_ORDER.includes(configUi.activeRole) ? configUi.activeRole : 'llm';
+    for (const role of ROLE_ORDER) {
+      const meta = ROLE_META[role] || { name: role };
+      const roleCfg = cfg.ai && typeof cfg.ai === 'object' && cfg.ai[role] && typeof cfg.ai[role] === 'object' ? cfg.ai[role] : {};
+      const panel = buildRolePanel(role, roleCfg);
+      panels[role] = panel;
+      body.appendChild(panel);
+      const providerId = configValue(roleCfg.provider);
+      const provider = catalogProvider(providerId);
+      const subtitle = provider ? provider.label : (providerId || '未配置');
+      tabs.appendChild(el('button', {
+        class: 'ai-role-tab', type: 'button', id: `tab-${role}`, dataset: { role },
+        attrs: { role: 'tab', 'aria-selected': role === activeRole ? 'true' : 'false', 'aria-controls': `panel-${role}` },
+        on: { click: () => activateRole(role) },
+      },
+        el('span', { class: 'ai-role-tab-name', text: meta.name }),
+        el('span', { class: 'ai-role-tab-sub', text: subtitle }),
+      ));
+    }
+    function activateRole(role) {
+      configUi.activeRole = role;
+      for (const key of ROLE_ORDER) {
+        const tab = $(`#tab-${key}`, tabs);
+        const panel = panels[key];
+        if (tab) tab.setAttribute('aria-selected', key === role ? 'true' : 'false');
+        if (panel) panel.hidden = key !== role;
+      }
+    }
+    card.appendChild(tabs);
+    card.appendChild(body);
+    activateRole(activeRole);
     return card;
   }
 
@@ -3535,11 +3818,19 @@
       const input = $(`[data-field="${field}"]`, card);
       return input ? String(input.value || '').trim() : '';
     };
+    const provider = resolveProviderValue(card);
+    if (!provider) {
+      throw configValidation('请选择服务商，或填写自定义服务商标识。', $('[data-field="provider"]', card) || null);
+    }
+    const model = resolveModelValue(card);
+    if (!model) {
+      throw configValidation('请选择模型，或填写自定义模型 ID。', $('[data-field="model"]', card) || null);
+    }
     const payload = {
-      provider: readConfigText(card, 'provider', '服务商标识', { required: true }),
+      provider,
       protocol: value('protocol') || 'openai',
       base_url: readConfigText(card, 'base_url', 'Base URL', { url: true }),
-      model: value('model'),
+      model,
     };
     if (role === 'asr') {
       payload.chunk_minutes = readConfigNumber(card, 'chunk_minutes', '分片时长', { min: 1, max: 60, integer: true });
@@ -3636,7 +3927,8 @@
       const latency = result && typeof result.latency_ms === 'number' && Number.isFinite(result.latency_ms)
         ? ` · 延迟 ${Math.round(result.latency_ms)} ms` : '';
       const message = `${result && result.message ? String(result.message) : (ok ? '服务商已响应。' : '未能连接服务商。')}${latency}`;
-      setRoleResult(role, { tone: ok ? 'success' : 'error', strong: ok ? '连接成功' : '连接失败', message });
+      const hint = result && result.hint ? String(result.hint) : '';
+      setRoleResult(role, { tone: ok ? 'success' : 'error', strong: ok ? '连接成功' : '连接失败', message, hint });
       if (ok) toast(`${ROLE_META[role].name}连接测试通过。`, 'success');
       else toast(`${ROLE_META[role].name}连接测试未通过：${message}`, 'error');
     } catch (error) {
@@ -3652,9 +3944,9 @@
   function buildConfigHead() {
     return el('div', { class: 'page-head' },
       el('div', { class: 'page-head-copy' },
-        el('span', { class: 'kicker', text: 'MODEL SETTINGS / 模型配置' }),
-        el('h1', { class: 'page-title' }, '模型配置', el('span', { class: 'title-dot', text: '.' })),
-        el('p', { class: 'page-lede', text: '按角色接入你信任的 AI 服务商。录制本身只在本机进行；密钥仅保存在本机配置中，不会回显在页面上。' }),
+        el('span', { class: 'kicker', text: 'AI & SETTINGS / 模型与服务' }),
+        el('h1', { class: 'page-title' }, '设置', el('span', { class: 'title-dot', text: '.' })),
+        el('p', { class: 'page-lede', text: '配置 AI 服务商与模型、采集设备与本机服务。录制本身只在本机进行；密钥仅保存在本机配置中，不会回显在页面上。' }),
       ),
       el('div', { class: 'head-actions' },
         el('span', { class: 'chip chip-green' }, icon('shield'), '仅保存于本机'),
@@ -4253,12 +4545,16 @@
     const cfg = state.config;
     page.appendChild(buildConfigBanner());
     page.appendChild(buildConfigPathRow(cfg));
-    const grid = el('div', { class: 'role-grid', id: 'role-grid' });
-    for (const role of ROLE_ORDER) {
-      const roleCfg = cfg.ai && typeof cfg.ai === 'object' && cfg.ai[role] && typeof cfg.ai[role] === 'object' ? cfg.ai[role] : {};
-      grid.appendChild(buildRoleCard(role, roleCfg));
+    if (MODEL_CATALOG.error) {
+      page.appendChild(el('div', { class: 'callout callout-warn', attrs: { role: 'note' } },
+        el('span', { class: 'config-banner-icon' }, icon('alert')),
+        el('div', { class: 'config-banner-body' },
+          el('div', { class: 'config-banner-title', text: '模型目录读取失败' }),
+          el('div', { class: 'config-banner-text', text: `${MODEL_CATALOG.error} 下拉框暂无可选服务商，请改用「自定义（OpenAI 兼容）」手填端点与模型，或更新本机 mrec 服务。` }),
+        ),
+      ));
     }
-    page.appendChild(grid);
+    page.appendChild(buildAiModelCard(cfg));
     page.appendChild(buildCaptureCard(cfg));
     page.appendChild(buildServerCard(cfg));
     const proxyCard = buildProxyCard();
@@ -4289,6 +4585,20 @@
     }
   }
 
+  async function loadModelCatalog() {
+    const first = !MODEL_CATALOG.loaded;
+    try {
+      const data = await apiGet('/api/model-catalog');
+      MODEL_CATALOG.data = data && typeof data === 'object' ? data : null;
+      MODEL_CATALOG.error = '';
+    } catch (error) {
+      MODEL_CATALOG.data = null;
+      MODEL_CATALOG.error = error && error.message ? error.message : '模型目录读取失败，请检查 mrec 服务是否已更新。';
+    }
+    MODEL_CATALOG.loaded = true;
+    if (first && state.route.name === 'config') renderConfig();
+  }
+
   async function loadProxyInfo() {
     try {
       const info = await apiGet('/api/config/proxy');
@@ -4304,6 +4614,7 @@
     renderConfig();
     loadConfig();
     loadProxyInfo();
+    if (!MODEL_CATALOG.loaded) loadModelCatalog();
   }
 
   // ------------------------------------------------------------------------

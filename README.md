@@ -22,12 +22,12 @@
 | 模块 | 已实现能力 |
 | --- | --- |
 | 采集 | WASAPI 系统声回环 + 麦克风双轨；48 kHz WAV；全局快捷键开始/暂停/恢复/标记/停止；主显示器全屏抓屏 |
-| 音频设备 | 配置页下拉选择系统声/麦克风设备（自动标注系统默认）；「测试」按钮实际打开设备测量 0.9 秒电平并给出 dBFS 结论 |
+| 音频设备 | 设置页下拉选择系统声/麦克风设备（自动标注系统默认）；「测试」按钮实际打开设备测量 0.9 秒电平并给出 dBFS 结论 |
 | 关键帧 | 场景差异 + 感知哈希去重；画面稳定后再抓帧；手动标记兜底；事件与关键帧 JSONL 落盘 |
 | 会话 | 单一写入者的状态机；原子写；异常退出后启动恢复（`interrupted`）；历史列表、重命名标题、删除、处理 |
 | AI 管线 | 四角色独立配置（ASR / OCR / Vision / LLM）；MiniMax 原生 ASR 与 OpenAI 兼容 Chat Completions；429/5xx/超时重试；断点缓存；原始素材保护 |
 | 报告 | 离线双栏 `report.html`（搜索、时间轴、关键帧索引、截图放大、折叠）；`export.html` 单文件内嵌图片；Markdown / Word / PDF 导出 |
-| 控制台 | 离线原生 HTML/CSS/JS；主控台、历史与报告预览、AI 配置页、连接测试、密钥脱敏、SSE 实时状态 |
+| 控制台 | 离线原生 HTML/CSS/JS；主控台、历史与报告预览、设置页（AI 服务商与模型合并成一张卡片）、连接测试、密钥脱敏、SSE 实时状态 |
 | 托盘 | Windows 系统托盘常驻；双击图标打开控制台；右键菜单「打开 mrec 控制台 / 退出 mrec」；退出时优雅停止本地服务 |
 | 隐私 | 仅监听 `127.0.0.1`；无遥测；密钥可用环境变量占位；`config.yaml` 与 `data/` 不入库 |
 
@@ -109,6 +109,8 @@ $env:DEEPSEEK_API_KEY = "sk-your-deepseek-key"
 
 ### AI 角色与默认分配
 
+控制台的「设置」页把四个角色合并成一张卡片：卡片顶部是角色页签（语音转写 / 文字识别 / 视觉理解 / 纪要生成），页签里先选**服务商**，再选该服务商提供的**模型**。切换服务商会自动带上官方端点与协议，并自动选中该角色在该服务商的**最低档模型**（成本最低的那一档）；模型下拉里同时列出标准档与旗舰档，也可以选「自定义模型…」手填 ID。
+
 | 角色 | 默认协议 | 默认服务 / 模型 | 用途 |
 | --- | --- | --- | --- |
 | `asr` | `minimax_asr` | MiniMax 中国站 `/v1/speech_to_text` · `asr-1.0` | 双轨音频切片转写、时间戳拼接；`mixed` 单轨可选整段单请求 + 说话人分离 |
@@ -123,13 +125,34 @@ $env:DEEPSEEK_API_KEY = "sk-your-deepseek-key"
 - `diarize_mixed`（默认 `false`）：仅对 `mixed` 单轨（如导入的视频混音）生效。开启后不再按 `chunk_minutes` 切片，而是把整段 `mixed.flac` 作为一次请求发送；协议为 `openai` 时附加表单字段 `spk=true`，服务端返回的 `spk0`/`spk1` 等说话人标签会映射为报告中的「说话人 1」「说话人 2」…。开启 `diarize_mixed: true` 时 `timeout_s` 自动按 3600 生效（无需手调）。`sys`/`mic` 双轨录制路径不受影响，始终按 `chunk_minutes` 分片且不传 `spk`。
 - `diarize_max_minutes`（默认 120，范围 1–480 分钟）：`mixed` 音轨允许整段单请求的最大时长；超过该时长时记录一条警告并回退到原来的分片逻辑（不传 `spk`，说话人保持 `unknown`）。
 
+> **MiniMax 的两类密钥不能混用**：订阅 Key（M Plan / Coding Plan，前缀 `sk-cp-`，<https://platform.minimax.cn/console/plan>）只用于 M 系列模型（如 `MiniMax-M4`）；按量付费 Key（平台 API，前缀 `sk-api-`，<https://platform.minimax.io/console/api-key>）用于普通对话模型与 ASR 转写（`asr-1.0`）。设置页在 API Key 下方会列出这两类密钥的适用范围，「测试连接」返回 401 时也会直接指出当前密钥属于哪一类、该换哪种。
+
+### 服务商与模型目录
+
+设置页下拉框里的目录集中在 `mrec/core/model_catalog.py`（页面通过 `GET /api/model-catalog` 读取），已收录这些中国主流服务商：
+
+| 服务商 | 官方端点 | 覆盖角色 | 最低档模型 |
+| --- | --- | --- | --- |
+| MiniMax（国内站） | `https://api.minimax.cn/v1` | 转写 / 识别 / 视觉 / 纪要 | `asr-1.0`、`MiniMax-M3.1-Flash` |
+| DeepSeek | `https://api.deepseek.com` | 识别 / 视觉 / 纪要 | `deepseek-flash` |
+| Kimi（月之暗面） | `https://api.moonshot.cn/v1` | 识别 / 视觉 / 纪要 | `kimi-k3` |
+| 阿里云百炼（通义千问） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 转写 / 识别 / 视觉 / 纪要 | `qwen-audio-3.1-asr-flash`、`qwen3.8-flash` |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | 转写 / 识别 / 视觉 / 纪要 | `GLM-ASR-2512`、`GLM-4.7-Flash` |
+| 火山方舟（豆包） | `https://ark.cn-beijing.volces.com/api/v3` | 识别 / 视觉 / 纪要 | `doubao-seed-2-0-mini-260428` |
+| 腾讯混元 | `https://api.hunyuan.cloud.tencent.com/v1` | 转写 / 识别 / 视觉 / 纪要 | `hy-asr-3.0`、`hy4-flash` |
+| 硅基流动 SiliconFlow | `https://api.siliconflow.cn/v1` | 转写 / 识别 / 视觉 / 纪要 | `FunAudioLLM/SenseVoiceSmall`、`Qwen/Qwen2.5-7B-Instruct` |
+| 公司内网 GLM 网关 | `http://10.10.1.226:1120/v1` | 纪要 | `glm-5.3-flash` |
+
+每个服务商下拉里还有「自定义（OpenAI 兼容）」，用于接入目录之外的兼容网关：手填服务商标识、端点与模型 ID。
+
 **重要说明**
 
-- 默认模型与端点按 2026-12-23 可查的官方文档整理，集中放在 `mrec/core/config.py` 与 `config.example.yaml`。服务商可能调整模型名或协议，上线前请在配置页点「测试连接」，必要时改成你账号可用的模型。
+- 目录里的端点与模型 ID 按 2026-12 可查的官方文档整理，集中放在 `mrec/core/model_catalog.py`（默认值在 `mrec/core/config.py` 与 `config.example.yaml`）。服务商可能调整模型名或协议，上线前请在设置页点「测试连接」，必要时改成你账号可用的模型；模型下拉里标着「未核实」的条目表示官方文档尚未逐条确认。
 - DeepSeek 官方没有公开的独立 ASR 端点；本项目默认用 MiniMax 做 ASR、DeepSeek 做 OCR、MiniMax 做视觉与纪要，也可以按角色替换成任意兼容服务。
 - MiniMax ASR 协议与 OpenAI `/audio/transcriptions` **不同**：前者是 `/speech_to_text` multipart（`model` + `file`），后者是 `/audio/transcriptions`。不要把 MiniMax 的 Key 配到 `openai` 协议的 ASR 上。
 - MiniMax `MiniMax-M3.1-Flash` 的思考模式只能开启；适配器不会发送它不支持的 `temperature` / `top_p` 给该模型。`llm.temperature` 仅用于兼容的 OpenAI 风格模型。
 - OCR 走 OpenAI 兼容多模态聊天接口；不同服务对图片格式/大小限制不同，失败会在处理状态与日志中可见，不会破坏原始素材。
+- 「公司内网 GLM 网关」是内网 LiteLLM 代理，只开放纯文本对话（实测 `glm-5.3-flash` / `glm-5.3` / `glm-5.2` / `glm-5.1` / `claude-sonnet-4-5` 可用）：网关没有多模态模型（图片输入返回 400），也没有 ASR 模型，因此只列在「纪要生成」角色下；转写与识别仍需外部服务商。
 
 ### 采集与其它配置
 
@@ -144,8 +167,8 @@ capture:
   jpeg_quality: 92
   audio_rate: 48000
   keep_wav: false           # 处理成功后是否保留临时 WAV
-  speaker: ""               # 留空=默认系统扬声器（回环）；建议在配置页下拉选择
-  microphone: ""            # 留空=默认麦克风；建议在配置页下拉选择
+  speaker: ""               # 留空=默认系统扬声器（回环）；建议在设置页下拉选择
+  microphone: ""            # 留空=默认麦克风；建议在设置页下拉选择
 hotkeys: { ... }
 server:
   host: 127.0.0.1           # 只允许回环地址
@@ -155,7 +178,7 @@ processing:
   auto_start: false         # 停止后是否自动启动 AI 管线
 ```
 
-`speaker` / `microphone` 直接写设备名字很容易填错（名称里带括号和厂商后缀，还可能随时被系统改掉）。配置页「采集、快捷键与高级设置 → 音频与设备」提供：
+`speaker` / `microphone` 直接写设备名字很容易填错（名称里带括号和厂商后缀，还可能随时被系统改掉）。设置页「采集、快捷键与高级设置 → 音频与设备」提供：
 
 - **下拉选择**：读取本机真实设备列表，每项标注声道数与「系统默认」；留空即跟随 Windows 默认设备。列表里找不到当前配置值时，会保留该项并标注「当前配置，设备列表中未找到」，不会静默改写你的配置。
 - **设备测试**：点「测试」会真正打开该设备 0.9 秒，测量峰值/均方根电平，用 dBFS 与电平条告诉你设备是否可用、是否真的有声音。系统声测试走 WASAPI 回环，所以测试期间请让会议软件或播放器出声；麦克风测试请对着麦克风说话。
@@ -165,16 +188,16 @@ processing:
 
 ## 故障排查
 
-配置页点「测试连接」失败时，按现象对号入座：
+设置页点「测试连接」失败时，按现象对号入座：
 
 | 现象 | 含义 | 处理 |
 |---|---|---|
 | `Invalid port: ':1]'` | 系统 `NO_PROXY` 里有客户端无法解析的写法（最常见是带方括号的 IPv6 `[::1]`） | mrec 会自动规范化；若仍失败，请把 `NO_PROXY` 改成 `localhost,127.0.0.1,::1` |
-| `HTTP 401` / `invalid api key` | 请求已到达服务商，是密钥本身无效 | 到服务商控制台重新生成 Key，更新 `ai.<角色>.api_key`，或改用环境变量 `${MINIMAX_API_KEY}` |
+| `HTTP 401` / `invalid api key` | 请求已到达服务商，是密钥本身无效 | 到服务商控制台重新生成 Key，更新 `ai.<角色>.api_key`，或改用环境变量 `${MINIMAX_API_KEY}`。MiniMax 还要注意订阅 Key（`sk-cp-`）与按量付费 Key（`sk-api-`）不能互换 |
 | `HTTP 403` / `model not found` | 密钥有效，但账号没有该模型权限 | 换成账号可用的模型名 |
-| 连接超时 / 连接被拒绝 | 系统代理不可用，或代理拒绝了该域名 | 看配置页「系统代理」卡片；把服务商域名加入系统 `NO_PROXY` |
+| 连接超时 / 连接被拒绝 | 系统代理不可用，或代理拒绝了该域名 | 看设置页「系统代理」卡片；把服务商域名加入系统 `NO_PROXY` |
 
-**系统代理**：mrec 沿用系统 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量。部分客户端无法解析 `NO_PROXY` 里的 `[::1]`、`::1/128`、`host:*` 等写法，mrec 在构造 HTTP 客户端前会把它们规范化（例如 `[::1]` → `::1`），并在配置页「系统代理」卡片显示当前生效的代理、规范化结果与被丢弃的条目。
+**系统代理**：mrec 沿用系统 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量。部分客户端无法解析 `NO_PROXY` 里的 `[::1]`、`::1/128`、`host:*` 等写法，mrec 在构造 HTTP 客户端前会把它们规范化（例如 `[::1]` → `::1`），并在设置页「系统代理」卡片显示当前生效的代理、规范化结果与被丢弃的条目。
 
 ## 数据与隐私
 
@@ -251,7 +274,7 @@ cache/               # 分片转写与逐帧 AI 结果缓存，用于断点续�
 - [x] P2 四角色 AI 配置、连接测试、ASR/OCR/Vision/LLM 管线、断点缓存、离线 HTML 报告
 - [x] P3（部分）单文件 HTML、Markdown/Word/PDF 导出、启动脚本、Windows 系统托盘常驻
 - [x] P3 导入已有 MP4 并复用时间轴/报告管线
-- [x] P3 设备下拉选择与设备测试（配置页「音频与设备」）
+- [x] P3 设备下拉选择与设备测试（设置页「音频与设备」）
 - [x] P3 自动更新提示（只提示，不下载、不安装）
 - [ ] 可选第三方说话人分离（默认关闭）
 

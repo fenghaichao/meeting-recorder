@@ -293,6 +293,13 @@ def create_app(
     def api_get_config() -> dict[str, Any]:
         return config_manager.public()
 
+    @app.get("/api/model-catalog")
+    def api_model_catalog() -> dict[str, Any]:
+        """返回可选服务商与模型目录，供配置页下拉选择。"""
+        from mrec.core.model_catalog import catalog_payload
+
+        return catalog_payload()
+
     @app.put("/api/config")
     def api_put_config(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         updated = config_manager.update(payload)

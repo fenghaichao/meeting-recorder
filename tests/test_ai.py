@@ -60,6 +60,22 @@ def test_endpoint_normalization() -> None:
     assert build_endpoint("https://x.test/base/", "/v1/chat/completions") == "https://x.test/base/v1/v1/chat/completions"
 
 
+def test_endpoint_keeps_explicit_version_segment() -> None:
+    """带版本段的 base_url 不再被补一个 /v1（智谱 v4、方舟 v3）。"""
+    assert (
+        chat_completions_url("https://open.bigmodel.cn/api/paas/v4")
+        == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    )
+    assert (
+        chat_completions_url("https://ark.cn-beijing.volces.com/api/v3")
+        == "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+    )
+    assert (
+        chat_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1")
+        == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    )
+
+
 def test_chat_retries_429_then_succeeds_with_retry_after() -> None:
     calls: list[httpx.Request] = []
     sleeps: list[float] = []
@@ -372,6 +388,54 @@ def test_role_connection_probe_ignores_diarize_mixed_timeout(monkeypatch: pytest
         assert direct.timeout_s == 3600.0
     finally:
         direct.close()
+
+
+def test_role_connection_probe_explains_401_with_key_surface_hint() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"type": "authorized_error", "message": "invalid api key (2049)"}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        result = probe_role_connection(
+            "ocr",
+            {
+                "provider": "minimax_cn",
+                "base_url": "https://api.minimax.cn/v1",
+                "api_key": "sk-cp-secret-value",
+                "model": "MiniMax-M3.1-Flash",
+            },
+            http_client=http_client,
+        )
+
+    assert result["ok"] is False
+    assert "HTTP 401" in result["message"]
+    assert "sk-cp-secret-value" not in result["message"]
+    hint = result["hint"]
+    assert "sk-cp-" in hint and "sk-api-" in hint
+    assert "MiniMax-M3.1-Flash" in hint
+    assert "platform.minimax.cn/console/plan" in hint
+
+
+def test_role_connection_probe_has_no_hint_for_other_providers() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        result = probe_role_connection(
+            "llm",
+            {
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-bad",
+                "model": "deepseek-chat",
+            },
+            http_client=http_client,
+        )
+
+    assert result["ok"] is False
+    assert "hint" not in result
 
 
 # ---------------------------------------------------------------------------

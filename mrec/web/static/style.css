@@ -2497,6 +2497,49 @@ code, kbd, pre {
 .role-desc { margin-top: 3px; font-size: 11.5px; line-height: 1.65; color: var(--muted); }
 .role-num { font-family: var(--font-mono); font-size: 9.5px; color: var(--muted-light); padding-top: 3px; flex: 0 0 auto; }
 
+/* 合并后的 AI 服务与模型卡片：一个卡片 + 角色标签页 */
+.ai-model-card { padding: 21px 22px 19px; display: flex; flex-direction: column; gap: 15px; min-width: 0; position: relative; overflow: hidden; }
+.ai-model-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--green), rgba(36, 89, 75, 0.25) 45%, transparent);
+}
+.ai-model-card .input, .ai-model-card .select { min-height: 38px; font-size: 12.5px; padding: 7px 11px; }
+.ai-model-card .select { padding-right: 30px; }
+.ai-role-tabs { display: flex; gap: 6px; flex-wrap: wrap; padding: 4px; border-radius: 14px; background: rgba(28, 42, 36, 0.035); border: 1px solid var(--line); }
+.ai-role-tab {
+  flex: 1 1 150px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+.ai-role-tab:hover { background: rgba(255, 255, 255, 0.72); color: var(--ink-soft); }
+.ai-role-tab[aria-selected="true"] { background: #fff; border-color: rgba(23, 63, 53, 0.16); color: var(--ink); box-shadow: 0 1px 2px rgba(28, 42, 36, 0.06); }
+.ai-role-tab-name { font-size: 13px; font-weight: 700; line-height: 1.4; }
+.ai-role-tab-sub { font-size: 10.5px; color: var(--muted-light); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-role-tab[aria-selected="true"] .ai-role-tab-sub { color: var(--muted); }
+.ai-role-body { display: flex; flex-direction: column; gap: 4px; }
+.ai-role-panel[hidden] { display: none; }
+.ai-sub-field { display: none; margin-top: 8px; }
+.ai-sub-field.is-visible { display: block; }
+.ai-sub-label { display: block; margin-bottom: 4px; font-size: 11px; color: var(--muted); }
+.ai-env-hint { color: var(--teal); }
+.ai-key-hint { color: var(--amber); }
+
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 13px; }
 .form-grid .span-2 { grid-column: 1 / -1; }
 .role-card .input, .role-card .select { min-height: 38px; font-size: 12.5px; padding: 7px 11px; }
@@ -2542,6 +2585,8 @@ code, kbd, pre {
 .role-result[data-tone="success"] { background: var(--green-soft); color: #174737; border: 1px solid rgba(23, 63, 53, 0.16); }
 .role-result[data-tone="error"] { background: var(--red-soft); color: #7b2b23; border: 1px solid rgba(166, 60, 48, 0.18); }
 .role-result .result-strong { font-weight: 700; }
+.role-result { flex-wrap: wrap; }
+.role-result .result-hint { flex: 1 0 100%; margin: 3px 0 0; padding-top: 5px; border-top: 1px solid rgba(123, 43, 35, 0.14); color: inherit; opacity: 0.92; }
 
 .capture-card { padding: 0; overflow: hidden; }
 .capture-summary {
