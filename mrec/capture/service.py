@@ -61,6 +61,7 @@ class RecorderService:
         self._hotkey_factory = hotkey_factory
         self._pipeline_factory = pipeline_factory
         self._lock = threading.RLock()
+        self._auto_lock = threading.Lock()
         self._active: _ActiveSession | None = None
         self._last_session_id: str | None = None
         self._processing_id: str | None = None
@@ -288,22 +289,35 @@ class RecorderService:
     def set_auto_screenshot(self, enabled: bool) -> bool:
         """切换当前活跃录制的自动截图开关；无活跃录制时抛出 ServiceError。"""
         enabled = bool(enabled)
-        with self._lock:
-            active = self._active
-            if active is None or active.status not in {"recording", "paused"}:
-                raise ServiceError("当前没有正在进行的录制，无法切换自动截图。")
-            changed = active.auto_screenshot != enabled
-            active.auto_screenshot = enabled
-            worker = active.screen_worker
-        if worker is not None:
+        # 专用锁串行化「读取/更新会话状态 → 应用 worker → 发布 state」；
+        # 调用 worker 前必须释放 self._lock，避免与 worker 持 _capture_lock 调 saver 争锁死锁。
+        with self._auto_lock:
+            with self._lock:
+                active = self._active
+                if active is None or active.status not in {"recording", "paused"}:
+                    raise ServiceError("当前没有正在进行的录制，无法切换自动截图。")
+                previous = active.auto_screenshot
+                changed = previous != enabled
+                active.auto_screenshot = enabled
+                worker = active.screen_worker
             setter = getattr(worker, "set_auto_screenshot", None)
             if callable(setter):
-                setter(enabled)
-        if changed:
+                try:
+                    setter(enabled)
+                except Exception as exc:
+                    with self._lock:
+                        actual = getattr(worker, "auto_screenshot", None)
+                        active.auto_screenshot = actual if isinstance(actual, bool) else previous
+                    raise ServiceError(f"切换自动截图失败：{exc}") from exc
             with self._lock:
-                if self._active is active:
-                    self._publish_state()
-        return enabled
+                if self._active is active and active.status in {"recording", "paused"}:
+                    if changed:
+                        self._publish_state()
+                    return enabled
+                # 会话在切换过程中停止或被新会话替换：不发布旧会话 state，并回滚旧会话标记。
+                if active.auto_screenshot == enabled:
+                    active.auto_screenshot = previous
+                raise ServiceError("当前没有正在进行的录制，无法切换自动截图。")
 
     def _on_track_first(self, active: _ActiveSession, track: str, offset_ms: int) -> None:
         with self._lock:

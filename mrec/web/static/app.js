@@ -7,6 +7,8 @@
 (() => {
   'use strict';
 
+  const AutoScreenshot = globalThis.MrecAutoScreenshot;
+  const AUTO_SCREENSHOT_ENDPOINT = '/api/record/auto-screenshot';
   const DEFAULT_HOTKEYS = {
     start: 'ctrl+alt+r', mark: 'ctrl+alt+k', pause: 'ctrl+alt+p', stop: 'ctrl+alt+s',
     auto_screenshot_off: 'ctrl+alt+z', auto_screenshot_on: 'ctrl+alt+x',
@@ -103,8 +105,7 @@
     liveSeedToken: 0,
     sse: { source: null, url: null, sessionId: null, generation: 0, retryTimer: null, status: 'idle' },
     actionBusy: '',
-    autoScreenshotDraft: true,
-    autoScreenshotPending: null,
+    autoScreenshotUi: AutoScreenshot.createUiState(),
     processBusyId: '',
     deleteBusyId: '',
     archiveBusyId: '',
@@ -309,22 +310,19 @@
   }
 
   function isActiveRecording(s = state.apiState) {
-    return Boolean(s.active_session_id) && isActiveRecordingStatus(s.status);
+    return AutoScreenshot.isActiveRecording(s);
   }
 
   function autoScreenshotDesired() {
-    if (isActiveRecording()) return Boolean(state.apiState.auto_screenshot);
-    return Boolean(state.autoScreenshotDraft);
+    return AutoScreenshot.isChecked(state.autoScreenshotUi, isActiveRecording(), state.apiState.auto_screenshot);
   }
 
   function updateAutoScreenshotControl() {
     const input = $('#auto-screenshot-toggle');
     if (!input) return;
     const active = isActiveRecording();
-    const pending = active && state.autoScreenshotPending !== null;
-    const checked = pending
-      ? Boolean(state.autoScreenshotPending)
-      : (active ? Boolean(state.apiState.auto_screenshot) : Boolean(state.autoScreenshotDraft));
+    const pending = AutoScreenshot.isBusy(state.autoScreenshotUi, active);
+    const checked = AutoScreenshot.isChecked(state.autoScreenshotUi, active, state.apiState.auto_screenshot);
     input.checked = checked;
     input.disabled = pending;
     const label = input.closest ? input.closest('.hero-auto-toggle') : null;
@@ -753,9 +751,7 @@
   function applyApiState(raw) {
     const prev = state.apiState;
     const merged = normalizeState({ ...prev, ...(raw && typeof raw === 'object' ? raw : {}) });
-    const prevActive = Boolean(prev.active_session_id) && isActiveRecordingStatus(prev.status);
-    const nextActive = Boolean(merged.active_session_id) && isActiveRecordingStatus(merged.status);
-    if (prevActive && !nextActive) state.autoScreenshotDraft = true;
+    state.autoScreenshotUi = AutoScreenshot.reconcileServerState(state.autoScreenshotUi, prev, merged);
     const prevCur = currentSessionId(prev);
     const nextCur = currentSessionId(merged);
     const prevSig = state.stateSignature;
@@ -1463,11 +1459,9 @@
     updateHeroButtons();
     try {
       if (action === 'start') {
-        const title = state.titleDraft.trim();
         const toggle = $('#auto-screenshot-toggle');
-        const autoScreenshot = toggle ? Boolean(toggle.checked) : Boolean(state.autoScreenshotDraft);
-        const payload = { auto_screenshot: autoScreenshot };
-        if (title) payload.title = title;
+        const autoScreenshot = toggle ? Boolean(toggle.checked) : autoScreenshotDesired();
+        const payload = AutoScreenshot.buildStartPayload(state.titleDraft, autoScreenshot);
         const meta = await apiPost('/api/record/start', payload);
         if (meta && meta.id) state.lastNotifiedStartId = meta.id;
         state.titleDraft = '';
@@ -1508,35 +1502,40 @@
     if (!input) return;
     const desired = Boolean(input.checked);
     if (!isActiveRecording()) {
-      state.autoScreenshotDraft = desired;
+      state.autoScreenshotUi = AutoScreenshot.setDraft(state.autoScreenshotUi, desired);
       updateAutoScreenshotControl();
       return;
     }
-    if (state.autoScreenshotPending !== null) {
+    const sessionId = state.apiState.active_session_id;
+    const outcome = await AutoScreenshot.toggleActive({
+      ui: state.autoScreenshotUi,
+      active: true,
+      desired,
+      currentEnabled: Boolean(state.apiState.auto_screenshot),
+      endpoint: AUTO_SCREENSHOT_ENDPOINT,
+      post: apiPost,
+      onPending: (pendingUi) => {
+        state.autoScreenshotUi = pendingUi;
+        updateAutoScreenshotControl();
+      },
+      notifyError: notifyErrorOnce,
+    });
+    if (state.apiState.active_session_id !== sessionId || !isActiveRecording()) {
+      state.autoScreenshotUi = AutoScreenshot.clearPending(state.autoScreenshotUi);
       updateAutoScreenshotControl();
       return;
     }
-    const previous = Boolean(state.apiState.auto_screenshot);
-    state.autoScreenshotPending = desired;
-    updateAutoScreenshotControl();
-    try {
-      const result = await apiPost('/api/record/auto-screenshot', { enabled: desired });
-      state.autoScreenshotPending = null;
-      if (result && typeof result.auto_screenshot === 'boolean') {
-        state.apiState = { ...state.apiState, auto_screenshot: result.auto_screenshot };
-        state.stateSignature = stateSignature(state.apiState);
-      }
-      updateDashboard();
-    } catch (error) {
-      state.autoScreenshotPending = null;
-      state.apiState = { ...state.apiState, auto_screenshot: previous };
+    if (outcome.skipped) {
+      updateAutoScreenshotControl();
+      return;
+    }
+    state.autoScreenshotUi = outcome.ui;
+    if (outcome.ok && typeof outcome.enabled === 'boolean') {
+      state.apiState = { ...state.apiState, auto_screenshot: outcome.enabled };
       state.stateSignature = stateSignature(state.apiState);
-      updateDashboard();
-      notifyErrorOnce(error && error.message ? error.message : '切换自动截图失败，请稍后重试。');
-    } finally {
-      state.autoScreenshotPending = null;
-      updateAutoScreenshotControl();
     }
+    updateDashboard();
+    updateAutoScreenshotControl();
   }
 
   // Live preview / event stream builders

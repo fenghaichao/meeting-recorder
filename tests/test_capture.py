@@ -111,7 +111,15 @@ class FakeHotkey:
         self.stopped = True
 
 
-def make_service(tmp_path, monkeypatch, *, audio_cls=FakeAudio, pipeline_factory=None, start_hotkeys=False):
+def make_service(
+    tmp_path,
+    monkeypatch,
+    *,
+    audio_cls=FakeAudio,
+    pipeline_factory=None,
+    start_hotkeys=False,
+    screen_factory=FakeScreen,
+):
     store = SessionStore(tmp_path / "data")
     config = ConfigManager(tmp_path / "config.yaml")
     bus = EventBus()
@@ -128,7 +136,7 @@ def make_service(tmp_path, monkeypatch, *, audio_cls=FakeAudio, pipeline_factory
         bus,
         clock_factory=clock_factory,
         audio_factory=audio_cls,
-        screen_factory=FakeScreen,
+        screen_factory=screen_factory,
         hotkey_factory=FakeHotkey,
         pipeline_factory=pipeline_factory,
         start_hotkeys=start_hotkeys,
@@ -288,6 +296,265 @@ def test_service_hotkeys_auto_screenshot_actions(tmp_path, monkeypatch):
     new = service._hotkey_worker
     assert new is not old and old.stopped is True and new.started is True
     assert set(new.callbacks) == expected
+
+
+@pytest.mark.parametrize(("first_enabled", "second_enabled"), [(False, True), (True, False)])
+def test_set_auto_screenshot_serializes_concurrent_toggles(
+    tmp_path, monkeypatch, first_enabled, second_enabled
+):
+    class BlockingToggleScreen(FakeScreen):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.first_entered = threading.Event()
+            self.second_entered = threading.Event()
+            self.release_first = threading.Event()
+            self._gate_lock = threading.Lock()
+            self._first_started = False
+            self.worker_calls: list[bool] = []
+            self.applied: list[bool] = []
+
+        def set_auto_screenshot(self, enabled: bool) -> None:
+            enabled = bool(enabled)
+            with self._gate_lock:
+                self.worker_calls.append(enabled)
+                is_first = not self._first_started
+                if is_first:
+                    self._first_started = True
+            if is_first:
+                self.first_entered.set()
+                self.release_first.wait(timeout=5.0)
+            else:
+                self.second_entered.set()
+            super().set_auto_screenshot(enabled)
+            self.applied.append(enabled)
+
+    service, _, _, _, _ = make_service(tmp_path, monkeypatch, screen_factory=BlockingToggleScreen)
+    service.start_recording(auto_screenshot=True)
+    worker = service._active.screen_worker
+    assert worker.auto_screenshot is True
+    results: list[bool] = []
+    errors: list[Exception] = []
+
+    def call(enabled: bool) -> None:
+        try:
+            results.append(service.set_auto_screenshot(enabled))
+        except Exception as exc:  # pragma: no cover - 失败时汇总给断言
+            errors.append(exc)
+
+    first = threading.Thread(target=call, args=(first_enabled,))
+    first.start()
+    assert worker.first_entered.wait(2.0)
+    second = threading.Thread(target=call, args=(second_enabled,))
+    second.start()
+    # 专用锁应阻止第二个线程在第一个 worker 调用未完成时进入 worker；
+    # 未串行化时第二个调用会先完成并造成最终状态失配。
+    second_entered_early = worker.second_entered.wait(0.5)
+    worker.release_first.set()
+    first.join(3.0)
+    second.join(3.0)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == []
+    assert second_entered_early is False
+    assert results == [first_enabled, second_enabled]
+    assert service.state()["auto_screenshot"] is second_enabled
+    assert worker.auto_screenshot is second_enabled
+    assert worker.worker_calls[-1] is second_enabled
+    assert worker.applied[-1] is second_enabled
+
+
+def test_set_auto_screenshot_worker_failure_rolls_back(tmp_path, monkeypatch):
+    class FailingScreen(FakeScreen):
+        def set_auto_screenshot(self, enabled: bool) -> None:
+            self.auto_screenshot_calls.append(bool(enabled))
+            raise RuntimeError("setter boom")
+
+    service, _, _, bus, _ = make_service(tmp_path, monkeypatch, screen_factory=FailingScreen)
+    service.start_recording()
+    worker = service._active.screen_worker
+    assert worker.auto_screenshot is True
+    sub = bus.subscribe()
+    with pytest.raises(ServiceError, match="切换自动截图失败"):
+        service.set_auto_screenshot(False)
+    assert service.state()["auto_screenshot"] is True
+    assert worker.auto_screenshot is True
+    assert worker.auto_screenshot_calls == [False]
+    assert sub.empty()
+
+
+def test_set_auto_screenshot_does_not_publish_old_session_after_stop_or_replace(tmp_path, monkeypatch):
+    class BlockingFirstScreen(FakeScreen):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self._gate_lock = threading.Lock()
+            self._first = True
+
+        def set_auto_screenshot(self, enabled: bool) -> None:
+            with self._gate_lock:
+                first = self._first
+                self._first = False
+            if first:
+                self.entered.set()
+                self.release.wait(timeout=5.0)
+            super().set_auto_screenshot(enabled)
+
+    service, _, _, bus, _ = make_service(tmp_path, monkeypatch, screen_factory=BlockingFirstScreen)
+    service.start_recording()
+    old_worker = service._active.screen_worker
+    errors: list[Exception] = []
+
+    def call() -> None:
+        try:
+            service.set_auto_screenshot(False)
+        except Exception as exc:
+            errors.append(exc)
+
+    toggler = threading.Thread(target=call)
+    toggler.start()
+    assert old_worker.entered.wait(2.0)
+    service.stop_recording()
+    service.start_recording()
+    new_worker = service._active.screen_worker
+    assert service.state()["auto_screenshot"] is True
+    assert new_worker is not old_worker
+    sub = bus.subscribe()
+    old_worker.release.set()
+    toggler.join(3.0)
+    assert not toggler.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], ServiceError)
+    assert service.state()["auto_screenshot"] is True
+    assert new_worker.auto_screenshot is True
+    events = []
+    while not sub.empty():
+        events.append(sub.get_nowait())
+    assert [event for event in events if event["type"] == "state"] == []
+
+
+def test_service_real_screen_worker_auto_screenshot_lifecycle(tmp_path, monkeypatch):
+    store = SessionStore(tmp_path / "data")
+    config = ConfigManager(tmp_path / "config.yaml")
+    config.update(
+        {
+            "capture": {
+                "probe_interval_ms": 100,
+                "settle_ms": 0,
+                "max_gap_s": 60,
+                "scene_threshold": 0.15,
+                "phash_threshold": 5,
+            }
+        }
+    )
+    bus = EventBus()
+    clocks: list[FakeClock] = []
+
+    def clock_factory(t0):
+        clock = FakeClock(t0)
+        clocks.append(clock)
+        return clock
+
+    current = [Image.new("RGB", (320, 200), (245, 242, 232))]
+    capture_event = threading.Event()
+    capture_calls = 0
+
+    def fake_capture():
+        nonlocal capture_calls
+        capture_calls += 1
+        capture_event.set()
+        return current[0].copy()
+
+    class CaptureOverrideScreenWorker(ScreenWorker):
+        def __init__(self, **kwargs):
+            kwargs["capture"] = fake_capture
+            super().__init__(**kwargs)
+
+    service = RecorderService(
+        store,
+        config,
+        bus,
+        clock_factory=clock_factory,
+        audio_factory=FakeAudio,
+        screen_factory=CaptureOverrideScreenWorker,
+        hotkey_factory=FakeHotkey,
+        start_hotkeys=False,
+    )
+    service.start_recording(auto_screenshot=False)
+    sid = service.state()["active_session_id"]
+    worker = service._active.screen_worker
+    clock = clocks[0]
+    assert isinstance(worker, ScreenWorker)
+    try:
+        # 初始关闭：不抓屏、不探针、不保存。
+        assert not capture_event.wait(0.25)
+        assert capture_calls == 0
+        assert worker.probe_count == 0
+        assert worker.auto_saved_count == 0
+        assert store.read_jsonl(sid, "frames.jsonl") == []
+
+        # 从初始关闭重新开启：首探针只重设基准，不立刻留帧。
+        capture_event.clear()
+        service.set_auto_screenshot(True)
+        assert capture_event.wait(2.0)
+        assert _wait_until(lambda: worker.decider.last_probe is not None and worker.decider.last_kept_at_ms == 0)
+        baseline_probes = worker.probe_count
+        assert _wait_until(lambda: worker.probe_count >= baseline_probes + 2)
+        assert worker.auto_saved_count == 0
+        assert store.read_jsonl(sid, "frames.jsonl") == []
+
+        # 运行中关闭：无探针、无自动保存；手动截图仍可用。
+        service.set_auto_screenshot(False)
+        capture_event.clear()
+        probes_off = worker.probe_count
+        clock.advance(1000)
+        assert not capture_event.wait(0.25)
+        assert worker.probe_count == probes_off
+        manual = service.mark()
+        assert manual["source"] == "manual"
+        assert manual["ts"] == 1000
+        assert worker.auto_saved_count == 0
+        detail = service.get_session_detail(sid)
+        assert detail["meta"]["frames_count"] == 1
+        assert len(store.read_jsonl(sid, "marks.jsonl")) == 1
+
+        # 关闭期间累计超过 max_gap：仍不抓屏不保存。
+        capture_event.clear()
+        clock.advance(120_000)
+        assert not capture_event.wait(0.25)
+        assert worker.probe_count == probes_off
+        assert worker.auto_saved_count == 0
+        assert service.get_session_detail(sid)["meta"]["frames_count"] == 1
+
+        # 重新开启：首探针仅重设基准，不因关闭期间的 max_gap 立刻误存。
+        capture_event.clear()
+        probes_before_enable = worker.probe_count
+        service.set_auto_screenshot(True)
+        assert capture_event.wait(2.0)
+        assert _wait_until(lambda: worker.probe_count >= probes_before_enable + 1)
+        assert worker.decider.last_kept_at_ms == 121_000
+        after_first_probe = worker.probe_count
+        assert _wait_until(lambda: worker.probe_count >= after_first_probe + 2)
+        assert worker.auto_saved_count == 0
+        assert service.get_session_detail(sid)["meta"]["frames_count"] == 1
+
+        # 开启后的画面变化恢复 scene 判定并保存。
+        current[0] = Image.new("RGB", (320, 200), (20, 120, 90))
+        assert _wait_until(lambda: worker.auto_saved_count >= 1)
+        frames = store.read_jsonl(sid, "frames.jsonl")
+        assert len(frames) == 2
+        assert frames[-1]["source"] == "auto"
+        assert "scene" in frames[-1]["reasons"]
+
+        # 开启后重新计时的 max_gap 到点触发自动留帧。
+        clock.advance(60_000)
+        assert _wait_until(lambda: worker.auto_saved_count >= 2)
+        frames = store.read_jsonl(sid, "frames.jsonl")
+        assert len(frames) == 3
+        assert frames[-1]["source"] == "auto"
+        assert "max_gap" in frames[-1]["reasons"]
+        assert service.get_session_detail(sid)["meta"]["frames_count"] == 3
+    finally:
+        if service._active is not None:
+            service.stop_recording()
 
 
 def test_service_manual_mark_and_files(tmp_path, monkeypatch):
