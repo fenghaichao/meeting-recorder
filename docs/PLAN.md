@@ -408,7 +408,7 @@ idle
 
 - **背景**：旧实现让 `httpx` 沿用系统 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 环境变量，并读取 Windows 注册表系统代理；部分 `NO_PROXY` 写法还会在构造客户端时触发 `Invalid port`。这会让用户无法在应用内选择直连，也可能在不知情时把请求发往系统代理。
 - **选项**：① 继续沿用系统/环境代理并规范化 `NO_PROXY`；② 修改系统环境变量；③ 应用级显式 `proxy` 配置，默认直连（`trust_env=False`），非空时显式挂载到所有出站 HTTP(S) 请求；④ 系统设置页提供只读开关。
-- **决定**：采用 ③。`config.yaml` 顶层新增 `proxy: ""`，空串默认直连，AI 客户端、`/api/config/test` 连接测试与更新检查（显式 `ProxyHandler`/`build_opener`）统一遵循；非空值必须是含 host 的 `http://` 或 `https://` 地址，保存前按 trim 校验，非法值返回 400。不在应用内改写环境变量或系统设置。
+- **决定**：采用 ③。`config.yaml` 顶层新增 `proxy: ""`，空串默认直连，AI 客户端、`/api/config/test` 连接测试与更新检查（显式 `ProxyHandler`/`build_opener`，显式代理处理器绕过 `proxy_bypass`）统一遵循；非空值 trim 后必须是含 host 的 `http://` 或 `https://` 地址且能通过 `httpx` 代理解析，非法值返回 400。不在应用内改写环境变量或系统设置。
 - **取舍**：不再保留旧的环境代理读取与 `NO_PROXY` 规范化逻辑，`trust_env=False` 也同时不读取 `SSL_CERT_FILE`/`SSL_CERT_DIR`、`.netrc` 等环境配置；以默认直连与显式代理行为可预期为优先。
 - **可见性**：移除 `GET /api/config/proxy` 只读端点与旧只读卡片；系统设置页「系统代理」改为可编辑卡片（`GET/PUT /api/config` 读写顶层 `proxy`），保存后立即生效并持久化。
 - 任何未核实的外部 API 信息不得写入默认配置或产品承诺，直到有官方依据并完成最小验证。

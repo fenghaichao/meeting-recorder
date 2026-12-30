@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 import yaml
 
@@ -90,23 +91,58 @@ def test_config_proxy_default_validation_and_persistence(tmp_path):
     reloaded = ConfigManager(path)
     assert reloaded.resolved["proxy"] == "http://127.0.0.1:19999"
 
-    manager.update({"proxy": "https://proxy.example.com:8443"})
-    assert ConfigManager(path).resolved["proxy"] == "https://proxy.example.com:8443"
+    # 空白输入合法并归一化为空串（直连），同时持久化。
+    for blank in ("", "   ", " \t\n "):
+        manager.update({"proxy": blank})
+        assert manager.resolved["proxy"] == ""
+        assert manager.public()["proxy"] == ""
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["proxy"] == ""
+        assert ConfigManager(path).resolved["proxy"] == ""
 
-    manager.update({"proxy": ""})
-    assert manager.resolved["proxy"] == ""
+    # 已有配置文件写纯空白也可加载并按空代理生效。
+    path.write_text('proxy: "   "\n', encoding="utf-8")
+    assert load_raw_config(path)["proxy"] == ""
     assert ConfigManager(path).resolved["proxy"] == ""
 
+    manager = ConfigManager(path)
+    for good in (
+        "https://proxy.example.com:8443",
+        "http://[::1]:8080",
+        "http://[2001:db8::1]",
+        "http://user:pass@proxy.example.com:3128",
+        "https://user:p%40ss@proxy.example.com:8443",
+        "HTTP://Proxy.Example.com:8080",
+    ):
+        manager.update({"proxy": good})
+        assert manager.resolved["proxy"] == good
+        assert ConfigManager(path).resolved["proxy"] == good
+        with httpx.Client(proxy=good, trust_env=False):
+            pass
+
+    manager.update({"proxy": "http://127.0.0.1:19999"})
+    valid_text = path.read_text(encoding="utf-8")
     for bad in (
-        "   ",
         "ftp://127.0.0.1:21",
         "socks5://127.0.0.1:1080",
         "http://",
         "https:///path",
         "http://:8080",
         "http://127.0.0.1:99999",
+        "http://127.0.0.1:65536",
         "http://127.0.0.1:0",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:-1",
         "http://exa mple.com",
+        "http://host/a b",
+        "http://host\x00",
+        "http://host\n",
+        "http://exa\nmple.com",
+        "http://host\r",
+        "http://host\t:8080",
+        "http://host\x1f",
+        "http://host\x7f",
+        "\thttp://host\t",
+        "\x00",
         "not-a-url",
         123,
         None,
@@ -115,7 +151,8 @@ def test_config_proxy_default_validation_and_persistence(tmp_path):
     ):
         with pytest.raises(ConfigError):
             manager.update({"proxy": bad})
-    assert manager.resolved["proxy"] == ""
+        assert manager.resolved["proxy"] == "http://127.0.0.1:19999"
+        assert path.read_text(encoding="utf-8") == valid_text
 
 
 def test_session_atomic_write_and_traversal(tmp_path):

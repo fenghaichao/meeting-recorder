@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import urllib.request
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import mrec.update as update
 
@@ -45,6 +49,40 @@ def _patch_opener(monkeypatch, payload=None, error=None):
 
     monkeypatch.setattr(update, "build_opener", fake_build_opener)
     return captured
+
+
+_RELEASE_PAYLOAD = {
+    "tag_name": "v0.2.0",
+    "html_url": "https://github.com/o/r/releases/tag/v0.2.0",
+    "published_at": "2026-01-01T00:00:00Z",
+    "body": "notes",
+}
+
+
+@contextmanager
+def _serve_http(hits: list[str]):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = json.dumps(_RELEASE_PAYLOAD).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_parse_version_handles_prefixes_and_suffixes():
@@ -142,6 +180,45 @@ def test_update_checker_reads_proxy_from_provider(monkeypatch):
     configured["value"] = "http://127.0.0.1:19999"
     assert checker.check()["ok"] is True
     assert seen == ["", "http://127.0.0.1:19999"]
+
+
+def test_update_check_direct_uses_target_without_environment_proxy(monkeypatch):
+    target_hits: list[str] = []
+    proxy_hits: list[str] = []
+    with _serve_http(target_hits) as target_port, _serve_http(proxy_hits) as proxy_port:
+        target_url = f"http://127.0.0.1:{target_port}/releases/latest"
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        monkeypatch.setattr(update, "_RELEASES_API", target_url)
+        for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.setenv(key, proxy_url)
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("no_proxy", "*")
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: True)
+        result = update.check_for_update(current="0.1.0")
+    assert result["ok"] is True
+    assert result["latest"] == "0.2.0"
+    assert target_hits == ["/releases/latest"]
+    assert proxy_hits == []
+
+
+def test_update_check_explicit_proxy_ignores_no_proxy_and_registry_override(monkeypatch):
+    for no_proxy in ("127.0.0.1", "*"):
+        target_hits: list[str] = []
+        proxy_hits: list[str] = []
+        with _serve_http(target_hits) as target_port, _serve_http(proxy_hits) as proxy_port:
+            target_url = f"http://127.0.0.1:{target_port}/releases/latest"
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            monkeypatch.setattr(update, "_RELEASES_API", target_url)
+            monkeypatch.setenv("NO_PROXY", no_proxy)
+            monkeypatch.setenv("no_proxy", no_proxy)
+            monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+            monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: True)
+            result = update.check_for_update(current="0.1.0", proxy=proxy_url)
+        assert result["ok"] is True, no_proxy
+        assert result["latest"] == "0.2.0"
+        assert len(proxy_hits) == 1
+        assert f"127.0.0.1:{target_port}" in proxy_hits[0]
+        assert target_hits == [], no_proxy
 
 
 def test_update_checker_caches_and_never_raises():

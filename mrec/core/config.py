@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 
 
@@ -142,11 +143,11 @@ def _require_number(value: Any, name: str, low: float, high: float) -> None:
 def _require_proxy_url(value: Any) -> None:
     if not isinstance(value, str):
         raise ConfigError("proxy 必须是字符串")
-    if not value:
-        return
     raw = value.strip()
     if not raw:
-        raise ConfigError("proxy 不能是空白字符串；留空请使用空字符串")
+        return
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise ConfigError("proxy 不能包含控制字符")
     if any(char.isspace() for char in raw):
         raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）")
     try:
@@ -157,8 +158,12 @@ def _require_proxy_url(value: Any) -> None:
         raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）") from None
     if parts.scheme.lower() not in {"http", "https"} or not host:
         raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）")
-    if port is not None and port <= 0:
+    if port is not None and not 1 <= port <= 65535:
         raise ConfigError("proxy 端口必须在 1–65535 之间")
+    try:
+        httpx.Proxy(raw)
+    except Exception:
+        raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）") from None
 
 
 def validate_config(config: dict[str, Any]) -> None:

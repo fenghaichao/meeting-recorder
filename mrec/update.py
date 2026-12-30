@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
 from typing import Any, Callable
-from urllib.request import OpenerDirector, ProxyHandler, Request, build_opener
+from urllib.parse import unquote
+from urllib.request import OpenerDirector, ProxyHandler, Request, _parse_proxy, build_opener
 
 from . import __version__
 
@@ -21,12 +23,33 @@ _RELEASES_API = "https://api.github.com/repos/{repo}/releases/latest"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
+class _ExplicitProxyHandler(ProxyHandler):
+    """显式代理处理器：无条件使用配置代理，不做 NO_PROXY/ProxyOverride 绕过判断。"""
+
+    def proxy_open(self, req: Request, proxy: str, type: str) -> Any:
+        orig_type = req.type
+        proxy_type, user, password, hostport = _parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        if user and password:
+            user_pass = f"{unquote(user)}:{unquote(password)}"
+            creds = base64.b64encode(user_pass.encode()).decode("ascii")
+            req.add_header("Proxy-authorization", "Basic " + creds)
+        hostport = unquote(hostport)
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
 def _build_opener(proxy: str) -> OpenerDirector:
     """构造更新检查使用的 opener：默认直连，显式代理只使用给定地址。"""
 
     proxy_url = (proxy or "").strip()
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
-    return build_opener(ProxyHandler(proxies))
+    if proxy_url:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        return build_opener(_ExplicitProxyHandler(proxies))
+    return build_opener(ProxyHandler({}))
 
 
 def parse_version(text: str) -> tuple[int, ...]:

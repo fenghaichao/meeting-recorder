@@ -265,6 +265,13 @@ def test_config_proxy_api_roundtrip_validation_and_persistence(app_env):
     initial = client.get("/api/config").json()
     assert initial["proxy"] == ""
 
+    for blank in ("   ", " \t\n "):
+        blank_update = client.put("/api/config", json={"proxy": blank})
+        assert blank_update.status_code == 200
+        assert blank_update.json()["proxy"] == ""
+        assert client.get("/api/config").json()["proxy"] == ""
+        assert ConfigManager(config.path).resolved["proxy"] == ""
+
     updated = client.put("/api/config", json={"proxy": "  http://127.0.0.1:19999  "})
     assert updated.status_code == 200
     assert updated.json()["proxy"] == "http://127.0.0.1:19999"
@@ -277,18 +284,40 @@ def test_config_proxy_api_roundtrip_validation_and_persistence(app_env):
     assert ConfigManager(config.path).resolved["proxy"] == "https://proxy.example.com:8443"
     assert "https://proxy.example.com:8443" in config.path.read_text(encoding="utf-8")
 
+    ipv6_update = client.put("/api/config", json={"proxy": "http://[::1]:8080"})
+    assert ipv6_update.status_code == 200
+    assert ipv6_update.json()["proxy"] == "http://[::1]:8080"
+    assert ConfigManager(config.path).resolved["proxy"] == "http://[::1]:8080"
+
+    userinfo_update = client.put(
+        "/api/config", json={"proxy": "http://user:pass@proxy.example.com:3128"}
+    )
+    assert userinfo_update.status_code == 200
+    assert userinfo_update.json()["proxy"] == "http://user:pass@proxy.example.com:3128"
+    assert ConfigManager(config.path).resolved["proxy"] == "http://user:pass@proxy.example.com:3128"
+
+    assert client.put("/api/config", json={"proxy": "https://proxy.example.com:8443"}).status_code == 200
+    valid_text = config.path.read_text(encoding="utf-8")
     for bad in (
-        "   ",
         "ftp://127.0.0.1:21",
         "http://",
         "http://:8080",
         "not a url",
+        "http://host\x00",
+        "http://host\n",
+        "http://exa\nmple.com",
+        "http://host\t:8080",
+        "http://host\x7f",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:abc",
         123,
         None,
     ):
         response = client.put("/api/config", json={"proxy": bad})
         assert response.status_code == 400, bad
         assert "proxy" in response.json()["detail"]
+        assert config.path.read_text(encoding="utf-8") == valid_text
+        assert ConfigManager(config.path).resolved["proxy"] == "https://proxy.example.com:8443"
     assert client.get("/api/config").json()["proxy"] == "https://proxy.example.com:8443"
 
     cleared = client.put("/api/config", json={"proxy": ""})
