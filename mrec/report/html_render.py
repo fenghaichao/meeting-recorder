@@ -191,7 +191,7 @@ def _render_ocr_layout(frame: Frame) -> str:
         )
     body = "\n".join(f"    {line}" for line in blocks)
     return (
-        '<details class="ocr-layout" open>\n'
+        '<details class="ocr-layout">\n'
         '  <summary class="ocr-layout-head"><span>按原图布局</span>'
         f'<span class="ocr-layout-meta">{len(frame.ocr_items)} 个文字块</span></summary>\n'
         '  <div class="ocr-layout-canvas" role="group" aria-label="按原图布局的 OCR 文字" '
@@ -235,10 +235,10 @@ def _render_frame_card(frame: Frame, inline_images: bool) -> str:
     ocr_html = ""
     if frame.ocr_text:
         ocr_html = (
-            '<div class="frame-text ocr">'
-            '<span class="frame-label">OCR</span>'
+            '<details class="frame-text ocr">'
+            '<summary class="frame-label">OCR</summary>'
             f'<p class="ocr-text searchable">{esc(frame.ocr_text)}</p>'
-            "</div>"
+            "</details>"
         )
     vlm_html = ""
     if frame.vlm_description:
@@ -934,6 +934,20 @@ button { font-family: inherit; }
   display: block; margin-bottom: 3px; font-size: 9.5px; font-weight: 700;
   letter-spacing: .16em; text-transform: uppercase; color: var(--muted);
 }
+.frame-text.ocr > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px;
+  margin: 0; padding: 0; user-select: none; -webkit-user-select: none;
+}
+.frame-text.ocr > summary::-webkit-details-marker { display: none; }
+.frame-text.ocr > summary::marker { content: ""; }
+.frame-text.ocr > summary::before {
+  content: ""; flex: none; width: 6px; height: 6px;
+  border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg); transition: transform .2s ease;
+}
+.frame-text.ocr[open] > summary { margin-bottom: 6px; }
+.frame-text.ocr[open] > summary::before { transform: rotate(45deg); }
+.frame-text.ocr > summary:hover { color: var(--ink-soft); }
 .frame-text p { margin: 0; font-size: 13.5px; line-height: 1.72; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .ocr-text { font-feature-settings: "tnum"; }
 .gap-card { min-width: 0; }

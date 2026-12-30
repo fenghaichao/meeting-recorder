@@ -699,6 +699,8 @@ def test_html_renders_ocr_canvas_with_percentages_and_keeps_plain_ocr(tmp_path: 
 
     for html in (report_html, export_html):
         assert html.count('class="ocr-layout"') == 1
+        layout_tag = re.search(r'<details class="ocr-layout"[^>]*>', html)
+        assert layout_tag and layout_tag.group(0) == '<details class="ocr-layout">'
         assert html.count('class="ocr-block searchable"') == 4
         assert "<summary class=\"ocr-layout-head\"><span>按原图布局</span>" in html
         assert "aspect-ratio:1920 / 1080;" in html
@@ -712,7 +714,7 @@ def test_html_renders_ocr_canvas_with_percentages_and_keeps_plain_ocr(tmp_path: 
         assert "left:5.000%;top:50.000%;width:20.000%;height:5.000%" in html
         assert "left:50.000%;top:9.630%;width:10.000%;height:10.000%" in html
         # 纯文本 OCR 列表与旧帧仍保留。
-        assert '<div class="frame-text ocr">' in html
+        assert '<details class="frame-text ocr">' in html
         assert "A1  A2" in html and "旧帧只有文字" in html
         # 坏 item 与坏 size 不渲染。
         assert "坏块" not in html
@@ -720,6 +722,38 @@ def test_html_renders_ocr_canvas_with_percentages_and_keeps_plain_ocr(tmp_path: 
 
     assert "src=\"data:image/jpeg;base64," in export_html
     assert "src=\"frames/" not in export_html
+
+
+def test_ocr_text_and_layout_are_collapsed_by_default_in_report_and_export(tmp_path: Path) -> None:
+    store, session_id, directory = _new_session(tmp_path, "OCR 默认收起")
+    _write_layout_fixture(store, session_id, directory)
+
+    outputs = ReportBuilder(store).build(session_id)
+
+    for key in ("html", "export_html"):
+        html = _read(Path(outputs[key]))
+
+        # 按原图布局默认收起：details 不携带 open。
+        layout_tags = re.findall(r'<details class="ocr-layout"[^>]*>', html)
+        assert layout_tags == ['<details class="ocr-layout">']
+        assert "按原图布局" in html and "4 个文字块" in html
+        assert 'class="ocr-layout-canvas"' in html
+
+        # 图片转成的 OCR 纯文本以 details 渲染，默认不展开，标题仍为 OCR。
+        ocr_blocks = re.findall(r'<details class="frame-text ocr">.*?</details>', html, re.S)
+        assert len(ocr_blocks) == 2
+        for block in ocr_blocks:
+            assert re.match(r'<details class="frame-text ocr">', block)
+            assert '<summary class="frame-label">OCR</summary>' in block
+            assert '<p class="ocr-text searchable">' in block
+            assert " open" not in block.split(">", 1)[0]
+        joined = "\n".join(ocr_blocks)
+        assert "A1  A2" in joined and "B1  B2" in joined
+        assert "旧帧只有文字" in joined
+
+        # 检索命中后自动展开 unit 内所有 details 的脚本逻辑保持存在。
+        assert "unit.querySelectorAll('details')" in html
+        assert "detail.open = true;" in html
 
 
 def test_old_report_without_coordinates_stays_unchanged(tmp_path: Path) -> None:
@@ -737,7 +771,11 @@ def test_old_report_without_coordinates_stays_unchanged(tmp_path: Path) -> None:
         assert "ocr-block" not in html
         assert "container-type" not in html
         assert "aspect-ratio" not in html
-        assert '<div class="frame-text ocr">' in html
+        # 旧无坐标报告的 OCR 纯文本同样默认收起。
+        ocr_tags = re.findall(r'<details class="frame-text ocr"[^>]*>', html)
+        assert len(ocr_tags) == 2
+        assert all(tag == '<details class="frame-text ocr">' for tag in ocr_tags)
+        assert '<p class="ocr-text searchable">' in html
     assert "文字版式" not in report_md
     if HAS_DOCX:
         from docx import Document
