@@ -286,11 +286,130 @@ class SessionStore:
         return changed
 
     def delete_session(self, session_id: str) -> None:
+        """删除会话：整个会话目录移入回收站并合并到唯一回收站条目，失败完整回滚。"""
+
         directory = self.session_dir(session_id)
-        if not directory.exists():
-            raise SessionNotFound(f"会话不存在：{session_id}")
         with self._lock:
-            shutil.rmtree(directory)
+            if not directory.is_dir():
+                raise SessionNotFound(f"会话不存在：{session_id}")
+            meta = self.read_meta(session_id)
+            target_root = self.trash_session_dir(session_id)
+            if target_root.exists() and not target_root.is_dir():
+                raise SessionError(f"回收站条目路径异常：{session_id}")
+            target_existed = target_root.is_dir()
+            manifest_path = target_root / "manifest.json"
+            old_manifest_exists = manifest_path.is_file()
+            old_manifest_bytes: bytes | None = None
+            if old_manifest_exists:
+                try:
+                    old_manifest_bytes = manifest_path.read_bytes()
+                except OSError:
+                    old_manifest_bytes = None
+            existing_manifest = self.read_json(manifest_path, {}) if target_existed else {}
+            if not isinstance(existing_manifest, dict):
+                existing_manifest = {}
+
+            dirs, files = self._tree_entries(directory)
+            for relative in dirs:
+                destination = target_root / relative
+                if destination.exists() and not destination.is_dir():
+                    raise SessionError(f"回收站中已存在同名路径，无法移入：{relative}")
+            for relative in files:
+                if (target_root / relative).exists():
+                    raise SessionError(f"回收站中已存在同名文件，无法移入：{relative}")
+
+            deleted_at = iso_now()
+            title = (
+                str(meta.get("title") or "").strip()
+                or str(existing_manifest.get("title") or "").strip()
+                or session_id
+            )
+            archived_at = existing_manifest.get("archived_at")
+            if not isinstance(archived_at, str) or not archived_at.strip():
+                archived_at = meta.get("archived_at")
+            if not isinstance(archived_at, str) or not archived_at.strip():
+                archived_at = None
+
+            moved: list[tuple[Path, Path]] = []
+            created_dirs: list[str] = []
+            created_target = False
+            try:
+                if not target_existed:
+                    self.trash_dir.mkdir(parents=True, exist_ok=True)
+                    target_root.mkdir(parents=True, exist_ok=False)
+                    created_target = True
+                for relative in dirs:
+                    destination = target_root / relative
+                    if not destination.exists():
+                        destination.mkdir(parents=True, exist_ok=True)
+                        created_dirs.append(relative)
+                for relative in files:
+                    source = directory / relative
+                    destination = target_root / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    moved.append((source, destination))
+                    self._move_entry(source, destination)
+                for relative in reversed(dirs):
+                    path = directory / relative
+                    if path.is_dir():
+                        try:
+                            path.rmdir()
+                        except OSError:
+                            pass
+                try:
+                    directory.rmdir()
+                except OSError as exc:
+                    raise SessionError(f"会话目录未能清空：{session_id}") from exc
+                trash_files = self._trash_files(target_root)
+                manifest = {
+                    "session_id": session_id,
+                    "title": title,
+                    "archived_at": archived_at,
+                    "deleted_at": deleted_at,
+                    "session_deleted": True,
+                    "archived": bool(meta.get("archived")),
+                    "file_count": len(trash_files),
+                    "size_bytes": sum(int(item["size"]) for item in trash_files),
+                    "files": trash_files,
+                }
+                self.write_json(manifest_path, manifest)
+            except Exception as exc:
+                rollback_errors: list[str] = []
+                for source, destination in reversed(moved):
+                    try:
+                        source.parent.mkdir(parents=True, exist_ok=True)
+                        if destination.exists():
+                            os.replace(destination, source)
+                    except Exception as rollback_exc:
+                        rollback_errors.append(f"{source.name}: {rollback_exc}")
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    for relative in dirs:
+                        (directory / relative).mkdir(parents=True, exist_ok=True)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"会话目录恢复: {rollback_exc}")
+                try:
+                    if old_manifest_exists and old_manifest_bytes is not None:
+                        self.atomic_write_bytes(manifest_path, old_manifest_bytes)
+                    elif not old_manifest_exists and manifest_path.exists():
+                        manifest_path.unlink()
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"回收站清单恢复: {rollback_exc}")
+                try:
+                    if created_target:
+                        if target_root.exists():
+                            shutil.rmtree(target_root)
+                    else:
+                        for relative in reversed(created_dirs):
+                            try:
+                                (target_root / relative).rmdir()
+                            except OSError:
+                                pass
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"回收站清理: {rollback_exc}")
+                if rollback_errors:
+                    raise SessionError(f"删除会话失败且回滚不完整：{exc}；{'；'.join(rollback_errors)}") from exc
+                raise SessionError(f"删除会话失败，已恢复原状：{exc}") from exc
 
     # ---------- 归档与回收站 ----------
     @classmethod
@@ -359,6 +478,44 @@ class SessionStore:
                 continue
             files.append({"path": path.relative_to(directory).as_posix(), "size": int(size)})
         return files
+
+    @staticmethod
+    def _tree_entries(directory: Path, *, exclude_manifest: bool = False) -> tuple[list[str], list[str]]:
+        dirs: list[str] = []
+        files: list[str] = []
+        for path in directory.rglob("*"):
+            if not path.is_dir() and not path.is_file():
+                continue
+            relative = path.relative_to(directory).as_posix()
+            if exclude_manifest and relative == "manifest.json":
+                continue
+            if path.is_dir():
+                dirs.append(relative)
+            else:
+                files.append(relative)
+        dirs.sort(key=lambda item: (item.count("/"), item))
+        files.sort()
+        return dirs, files
+
+    @staticmethod
+    def _remove_trash_entry(directory: Path) -> None:
+        manifest_path = directory / "manifest.json"
+        if manifest_path.exists():
+            manifest_path.unlink()
+        if directory.exists():
+            shutil.rmtree(directory)
+
+    @staticmethod
+    def _restore_conflicts(target: Path, dirs: list[str], files: list[str]) -> list[str]:
+        conflicts: list[str] = []
+        for relative in dirs:
+            destination = target / relative
+            if destination.exists() and not destination.is_dir():
+                conflicts.append(relative)
+        for relative in files:
+            if (target / relative).exists():
+                conflicts.append(relative)
+        return conflicts
 
     @staticmethod
     def _move_entry(source: Path, destination: Path) -> None:
@@ -442,21 +599,25 @@ class SessionStore:
                 manifest = self.read_json(directory / "manifest.json", {})
                 if not isinstance(manifest, dict):
                     manifest = {}
-                scanned_files = self._trash_files(directory)
-                manifest_files = manifest.get("files")
-                files = manifest_files if isinstance(manifest_files, list) else scanned_files
-                file_count = manifest.get("file_count")
-                if not isinstance(file_count, int) or isinstance(file_count, bool) or file_count < 0:
-                    file_count = len(scanned_files)
-                size_bytes = manifest.get("size_bytes")
-                if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
-                    size_bytes = sum(int(item.get("size") or 0) for item in scanned_files)
+                files = self._trash_files(directory)
+                file_count = len(files)
+                size_bytes = sum(int(item["size"]) for item in files)
                 archived_at = manifest.get("archived_at")
                 if not isinstance(archived_at, str) or not archived_at.strip():
                     try:
                         archived_at = iso_from_epoch_ms(int(directory.stat().st_mtime * 1000))
                     except OSError:
                         archived_at = None
+                deleted_at = manifest.get("deleted_at")
+                if not isinstance(deleted_at, str) or not deleted_at.strip():
+                    deleted_at = None
+                session_deleted = manifest.get("session_deleted")
+                if not isinstance(session_deleted, bool):
+                    legacy_deleted = manifest.get("deleted")
+                    session_deleted = legacy_deleted if isinstance(legacy_deleted, bool) else False
+                archived = manifest.get("archived")
+                if not isinstance(archived, bool):
+                    archived = not session_deleted
                 title = manifest.get("title")
                 if not isinstance(title, str) or not title.strip():
                     title = sid
@@ -465,16 +626,215 @@ class SessionStore:
                         "session_id": str(manifest.get("session_id") or sid),
                         "title": title,
                         "archived_at": archived_at,
+                        "deleted_at": deleted_at,
+                        "session_deleted": session_deleted,
+                        "deleted": session_deleted,
+                        "archived": archived,
+                        "kind": "deleted" if session_deleted else "archived",
                         "file_count": int(file_count),
                         "size_bytes": int(size_bytes),
                         "files": files,
                     }
                 )
         entries.sort(
-            key=lambda item: (str(item.get("archived_at") or ""), str(item.get("session_id") or "")),
+            key=lambda item: (
+                str(item.get("deleted_at") or item.get("archived_at") or ""),
+                str(item.get("session_id") or ""),
+            ),
             reverse=True,
         )
         return entries
+
+    def restore_from_trash(self, session_id: str) -> dict[str, Any]:
+        """从回收站还原：目标会话不存在则重建完整会话；目标仍存在则合并归档素材。"""
+
+        with self._lock:
+            trash_entry = self.trash_session_dir(session_id)
+            if not trash_entry.is_dir():
+                raise SessionNotFound(f"回收站中不存在会话条目：{session_id}")
+            target = self.session_dir(session_id)
+            manifest_path = trash_entry / "manifest.json"
+            manifest_raw: bytes | None = None
+            if manifest_path.is_file():
+                try:
+                    manifest_raw = manifest_path.read_bytes()
+                except OSError:
+                    manifest_raw = None
+            manifest = self.read_json(manifest_path, {})
+            if not isinstance(manifest, dict):
+                manifest = {}
+            dirs, files = self._tree_entries(trash_entry, exclude_manifest=True)
+            if target.exists():
+                return self._restore_into_existing(
+                    session_id, target, trash_entry, dirs, files, manifest, manifest_path, manifest_raw
+                )
+            return self._restore_new_session(
+                session_id, target, trash_entry, dirs, files, manifest, manifest_path, manifest_raw
+            )
+
+    def _restore_new_session(
+        self,
+        session_id: str,
+        target: Path,
+        trash_entry: Path,
+        dirs: list[str],
+        files: list[str],
+        manifest: dict[str, Any],
+        manifest_path: Path,
+        manifest_raw: bytes | None,
+    ) -> dict[str, Any]:
+        if target.exists():
+            raise SessionError(f"目标会话目录已存在：{session_id}")
+        meta_path = trash_entry / "meta.json"
+        if not meta_path.is_file():
+            raise SessionError(f"回收站条目缺少会话元数据：{session_id}")
+        try:
+            meta_raw = meta_path.read_bytes()
+            meta_data = json.loads(meta_raw.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SessionError(f"回收站条目会话元数据损坏：{session_id}") from exc
+        if not isinstance(meta_data, dict):
+            raise SessionError(f"回收站条目会话元数据格式错误：{session_id}")
+
+        has_materials = any(relative not in self.SUMMARY_KEEP_FILES for relative in files)
+        updated_meta = dict(meta_data)
+        if updated_meta.get("archived"):
+            if has_materials:
+                updated_meta.pop("archived", None)
+                updated_meta.pop("archived_at", None)
+            else:
+                archived_at = updated_meta.get("archived_at")
+                if not isinstance(archived_at, str) or not archived_at.strip():
+                    fallback = manifest.get("archived_at")
+                    if isinstance(fallback, str) and fallback.strip():
+                        updated_meta["archived_at"] = fallback
+
+        moved: list[tuple[Path, Path]] = []
+        created_session = False
+        try:
+            self.sessions_dir.mkdir(parents=True, exist_ok=True)
+            target.mkdir(parents=True, exist_ok=False)
+            created_session = True
+            for relative in dirs:
+                (target / relative).mkdir(parents=True, exist_ok=True)
+            for relative in files:
+                source = trash_entry / relative
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                moved.append((source, destination))
+                self._move_entry(source, destination)
+            restored = self.write_meta(session_id, updated_meta)
+            self._remove_trash_entry(trash_entry)
+            return restored
+        except Exception as exc:
+            rollback_errors: list[str] = []
+            for source, destination in reversed(moved):
+                try:
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists():
+                        os.replace(destination, source)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"{source.name}: {rollback_exc}")
+            try:
+                meta_path.parent.mkdir(parents=True, exist_ok=True)
+                self.atomic_write_bytes(meta_path, meta_raw)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"回收站元数据恢复: {rollback_exc}")
+            try:
+                if manifest_raw is not None and not manifest_path.exists():
+                    self.atomic_write_bytes(manifest_path, manifest_raw)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"回收站清单恢复: {rollback_exc}")
+            if created_session:
+                try:
+                    if target.exists():
+                        shutil.rmtree(target)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"会话目录清理: {rollback_exc}")
+            if rollback_errors:
+                raise SessionError(f"还原失败且回滚不完整：{exc}；{'；'.join(rollback_errors)}") from exc
+            raise SessionError(f"从回收站还原失败，已恢复原状：{exc}") from exc
+
+    def _restore_into_existing(
+        self,
+        session_id: str,
+        target: Path,
+        trash_entry: Path,
+        dirs: list[str],
+        files: list[str],
+        manifest: dict[str, Any],
+        manifest_path: Path,
+        manifest_raw: bytes | None,
+    ) -> dict[str, Any]:
+        if not target.is_dir():
+            raise SessionError(f"目标会话路径异常：{session_id}")
+        meta = self.read_meta(session_id)
+        if str(meta.get("status") or "") in self.ACTIVE_STATUSES:
+            raise SessionError("录制、暂停或处理中的会话不能从回收站还原素材。")
+        if not meta.get("archived"):
+            raise SessionError("目标会话不是已归档状态，无法合并回收站素材。")
+        conflicts = self._restore_conflicts(target, dirs, files)
+        if conflicts:
+            preview = "、".join(conflicts[:3])
+            suffix = f" 等 {len(conflicts)} 项" if len(conflicts) > 3 else ""
+            raise SessionError(f"还原冲突：目标会话中已存在同名文件（{preview}{suffix}）。")
+
+        meta_path = target / "meta.json"
+        meta_raw: bytes | None = None
+        try:
+            meta_raw = meta_path.read_bytes()
+        except OSError:
+            meta_raw = None
+
+        moved: list[tuple[Path, Path]] = []
+        created_dirs: list[str] = []
+        try:
+            for relative in dirs:
+                destination = target / relative
+                if not destination.exists():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(relative)
+            for relative in files:
+                source = trash_entry / relative
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                moved.append((source, destination))
+                self._move_entry(source, destination)
+            updated_meta = dict(meta)
+            updated_meta.pop("archived", None)
+            updated_meta.pop("archived_at", None)
+            restored = self.write_meta(session_id, updated_meta)
+            self._remove_trash_entry(trash_entry)
+            return restored
+        except Exception as exc:
+            rollback_errors: list[str] = []
+            for source, destination in reversed(moved):
+                try:
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists():
+                        os.replace(destination, source)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"{source.name}: {rollback_exc}")
+            try:
+                if meta_raw is not None:
+                    self.atomic_write_bytes(meta_path, meta_raw)
+                else:
+                    self.write_json(meta_path, meta)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"会话元数据恢复: {rollback_exc}")
+            try:
+                if manifest_raw is not None and not manifest_path.exists():
+                    self.atomic_write_bytes(manifest_path, manifest_raw)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"回收站清单恢复: {rollback_exc}")
+            for relative in reversed(created_dirs):
+                try:
+                    (target / relative).rmdir()
+                except OSError:
+                    pass
+            if rollback_errors:
+                raise SessionError(f"还原失败且回滚不完整：{exc}；{'；'.join(rollback_errors)}") from exc
+            raise SessionError(f"从回收站还原失败，已恢复原状：{exc}") from exc
 
     def clear_trash(self) -> int:
         removed = 0

@@ -445,6 +445,12 @@ class RecorderService:
                 raise ServiceError("录制或暂停中的会话不能删除，请先停止。")
             if self._processing_id == session_id:
                 raise ServiceError("会后处理中的会话不能删除。")
+            meta = self.store.read_meta(session_id)
+            status = str(meta.get("status") or "")
+            if status in self.store.ACTIVE_STATUSES:
+                if status == "processing":
+                    raise ServiceError("会后处理中的会话不能删除。")
+                raise ServiceError("录制或暂停中的会话不能删除，请先停止。")
             self.store.delete_session(session_id)
             if self._last_session_id == session_id:
                 self._last_session_id = None
@@ -481,6 +487,23 @@ class RecorderService:
     def clear_trash(self) -> int:
         with self._lock:
             return self.store.clear_trash()
+
+    def restore_from_trash(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            # 先做会话 ID 校验：非法/越界 ID 按现有 SessionError 行为拒绝。
+            self.store.trash_session_dir(session_id)
+            if self._active is not None and self._active.sid == session_id:
+                raise ServiceError("当前活跃会话不能从回收站还原覆盖，请先停止录制。")
+            if self._processing_id == session_id:
+                raise ServiceError("会后处理中的会话不能从回收站还原覆盖，请等待处理完成。")
+            try:
+                meta = self.store.restore_from_trash(session_id)
+            except SessionNotFound:
+                raise
+            except SessionError as exc:
+                raise ServiceError(str(exc)) from exc
+            self._publish_state()
+            return meta
 
     # ---------- 会后处理 ----------
     def start_processing(self, session_id: str) -> dict[str, Any]:

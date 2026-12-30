@@ -13,6 +13,7 @@ from mrec.core import (
     EventBus,
     SessionClock,
     SessionError,
+    SessionNotFound,
     SessionStore,
     expand_env,
     format_duration,
@@ -556,7 +557,13 @@ def test_trash_list_groups_survive_session_delete_and_clear(tmp_path):
     store.delete_session(sid1)
     entries = store.list_trash()
     assert len(entries) == 2
-    assert {entry["session_id"] for entry in entries} == {sid1, sid2}
+    by_id_after = {entry["session_id"]: entry for entry in entries}
+    assert set(by_id_after) == {sid1, sid2}
+    assert by_id_after[sid1]["session_deleted"] is True
+    assert isinstance(by_id_after[sid1]["deleted_at"], str) and by_id_after[sid1]["deleted_at"]
+    assert by_id_after[sid1]["file_count"] == len(ARCHIVE_FILES) + 3
+    assert by_id_after[sid2]["session_deleted"] is False
+    assert by_id_after[sid2]["file_count"] == len(ARCHIVE_FILES)
 
     assert store.clear_trash() == 2
     assert list(store.trash_dir.iterdir()) == []
@@ -564,3 +571,386 @@ def test_trash_list_groups_survive_session_delete_and_clear(tmp_path):
     assert store.clear_trash() == 0
     assert store.read_meta(sid2)["archived"] is True
     assert (store.session_dir(sid2) / "summary.json").is_file()
+
+
+def test_session_delete_moves_to_trash_and_restore_roundtrip(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="普通删除会话")
+    session_dir = store.session_dir(sid)
+    before_files = _tree_files(session_dir)
+    before_meta = store.read_meta(sid)
+
+    store.delete_session(sid)
+
+    assert not session_dir.exists()
+    trash_dir = store.trash_session_dir(sid)
+    assert trash_dir.is_dir()
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["title"] == "普通删除会话"
+    assert isinstance(manifest["deleted_at"], str) and manifest["deleted_at"]
+    assert manifest["session_deleted"] is True
+    assert manifest["archived"] is False
+    assert manifest["file_count"] == len(before_files)
+    assert manifest["size_bytes"] == sum(len(content) for content in before_files.values())
+    assert sorted(item["path"] for item in manifest["files"]) == sorted(before_files)
+    trash_files = _tree_files(trash_dir)
+    trash_files.pop("manifest.json")
+    assert trash_files == before_files
+
+    entries = store.list_trash()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid and entry["title"] == "普通删除会话"
+    assert entry["session_deleted"] is True and entry["deleted"] is True
+    assert entry["deleted_at"] == manifest["deleted_at"]
+    assert entry["kind"] == "deleted"
+    assert entry["file_count"] == len(before_files)
+    assert entry["size_bytes"] == manifest["size_bytes"]
+    assert sorted(item["path"] for item in entry["files"]) == sorted(before_files)
+
+    restored = store.restore_from_trash(sid)
+    assert restored["id"] == sid
+    assert restored["title"] == "普通删除会话"
+    assert restored["updated_at"]
+    assert "archived" not in restored and "archived_at" not in restored
+    assert {k: v for k, v in restored.items() if k != "updated_at"} == {
+        k: v for k, v in before_meta.items() if k != "updated_at"
+    }
+    assert not trash_dir.exists()
+    assert store.list_trash() == []
+    restored_files = _tree_files(session_dir)
+    assert {k: v for k, v in restored_files.items() if k != "meta.json"} == {
+        k: v for k, v in before_files.items() if k != "meta.json"
+    }
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+    assert (session_dir / "report.html").read_bytes() == ARCHIVE_FILES["report.html"]
+    assert (session_dir / "reports" / "report.docx").read_bytes() == ARCHIVE_FILES["reports/report.docx"]
+    with pytest.raises(SessionNotFound):
+        store.restore_from_trash(sid)
+
+
+def test_session_delete_rolls_back_when_move_or_manifest_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path / "move", title="删除移动失败")
+    session_dir = store.session_dir(sid)
+    before = _tree_files(session_dir)
+    original_move = SessionStore._move_entry
+    calls = {"count": 0}
+
+    def flaky_move(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟删除移动失败")
+        return original_move(source, destination)
+
+    monkeypatch.setattr(SessionStore, "_move_entry", staticmethod(flaky_move))
+    with pytest.raises(SessionError):
+        store.delete_session(sid)
+    assert calls["count"] == 2
+    assert _tree_files(session_dir) == before
+    assert not store.trash_session_dir(sid).exists()
+    assert list(store.trash_dir.iterdir()) == []
+
+    monkeypatch.setattr(SessionStore, "_move_entry", staticmethod(original_move))
+    store2, sid2 = _make_archivable_session(tmp_path / "manifest", title="删除清单失败")
+    session_dir2 = store2.session_dir(sid2)
+    before2 = _tree_files(session_dir2)
+    original_write_json = store2.write_json
+
+    def flaky_write_json(path, data):
+        if path.name == "manifest.json":
+            raise OSError("模拟删除 manifest 写入失败")
+        return original_write_json(path, data)
+
+    monkeypatch.setattr(store2, "write_json", flaky_write_json)
+    with pytest.raises(SessionError):
+        store2.delete_session(sid2)
+    assert _tree_files(session_dir2) == before2
+    assert not store2.trash_session_dir(sid2).exists()
+    assert list(store2.trash_dir.iterdir()) == []
+
+
+def test_archived_delete_merges_single_trash_entry_and_restores_full_session(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="归档后删除")
+    archived_meta = store.archive_session(sid)
+    archived_at = archived_meta["archived_at"]
+
+    store.delete_session(sid)
+
+    assert not store.session_dir(sid).exists()
+    entries = store.list_trash()
+    assert len(entries) == 1
+    entry = entries[0]
+    expected_paths = set(ARCHIVE_FILES) | {"meta.json", "summary.json", "summary.md"}
+    assert entry["session_id"] == sid
+    assert entry["session_deleted"] is True and entry["deleted"] is True
+    assert entry["archived"] is True
+    assert entry["archived_at"] == archived_at
+    assert isinstance(entry["deleted_at"], str) and entry["deleted_at"]
+    assert entry["kind"] == "deleted"
+    assert {item["path"] for item in entry["files"]} == expected_paths
+    assert entry["file_count"] == len(expected_paths)
+    trash_dir = store.trash_session_dir(sid)
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["archived_at"] == archived_at
+    assert manifest["session_deleted"] is True
+    assert manifest["deleted_at"] == entry["deleted_at"]
+    assert manifest["file_count"] == len(expected_paths)
+    assert manifest["size_bytes"] == entry["size_bytes"] == sum(
+        (trash_dir / item["path"]).stat().st_size for item in entry["files"]
+    )
+    for rel, content in ARCHIVE_FILES.items():
+        assert (trash_dir / rel).read_bytes() == content
+    assert store.read_json(trash_dir / "summary.json") == ARCHIVE_SUMMARY
+
+    restored = store.restore_from_trash(sid)
+
+    assert restored["id"] == sid
+    assert restored["title"] == "归档后删除"
+    assert "archived" not in restored and "archived_at" not in restored
+    assert not trash_dir.exists()
+    assert store.list_trash() == []
+    session_dir = store.session_dir(sid)
+    for rel, content in ARCHIVE_FILES.items():
+        assert (session_dir / rel).read_bytes() == content
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+    assert (session_dir / "summary.md").is_file()
+    assert store.read_meta(sid)["status"] == "stopped"
+    with pytest.raises(SessionNotFound):
+        store.restore_from_trash(sid)
+
+
+def test_trash_restore_into_existing_archived_session_restores_materials(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="归档直接还原")
+    archived_meta = store.archive_session(sid)
+    assert archived_meta["archived"] is True
+    trash_dir = store.trash_session_dir(sid)
+    assert (trash_dir / "audio" / "sys.wav").is_file()
+
+    restored = store.restore_from_trash(sid)
+
+    assert restored["id"] == sid
+    assert "archived" not in restored and "archived_at" not in restored
+    assert restored["updated_at"]
+    session_dir = store.session_dir(sid)
+    for rel, content in ARCHIVE_FILES.items():
+        assert not (trash_dir / rel).exists()
+        assert (session_dir / rel).read_bytes() == content
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+    assert (session_dir / "summary.md").is_file()
+    assert not trash_dir.exists()
+    assert store.list_trash() == []
+    assert not store.read_meta(sid).get("archived")
+
+
+def test_cleared_trash_then_archived_delete_restores_archived_minutes_only(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="归档清空后删除")
+    archived_meta = store.archive_session(sid)
+    assert store.clear_trash() == 1
+    assert store.list_trash() == []
+
+    store.delete_session(sid)
+
+    assert not store.session_dir(sid).exists()
+    entries = store.list_trash()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid
+    assert entry["session_deleted"] is True
+    assert entry["archived"] is True
+    assert entry["file_count"] == 3
+    assert {item["path"] for item in entry["files"]} == {"meta.json", "summary.json", "summary.md"}
+    trash_dir = store.trash_session_dir(sid)
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["archived_at"] == archived_meta["archived_at"]
+    assert manifest["session_deleted"] is True
+
+    restored = store.restore_from_trash(sid)
+
+    assert restored["archived"] is True
+    assert restored["archived_at"] == archived_meta["archived_at"]
+    session_dir = store.session_dir(sid)
+    assert sorted(path.name for path in session_dir.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+    assert not (session_dir / "audio").exists()
+    assert store.list_trash() == []
+    assert not trash_dir.exists()
+
+
+def test_trash_restore_rolls_back_when_move_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path, title="还原移动失败")
+    store.delete_session(sid)
+    trash_dir = store.trash_session_dir(sid)
+    before_trash = _tree_files(trash_dir)
+    original_move = SessionStore._move_entry
+    calls = {"count": 0}
+
+    def flaky_move(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟还原移动失败")
+        return original_move(source, destination)
+
+    monkeypatch.setattr(SessionStore, "_move_entry", staticmethod(flaky_move))
+    with pytest.raises(SessionError):
+        store.restore_from_trash(sid)
+
+    assert calls["count"] == 2
+    assert not store.session_dir(sid).exists()
+    assert _tree_files(trash_dir) == before_trash
+    entries = store.list_trash()
+    assert len(entries) == 1 and entries[0]["session_id"] == sid
+
+
+def test_trash_restore_rolls_back_when_meta_write_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path, title="还原元数据失败")
+    store.delete_session(sid)
+    trash_dir = store.trash_session_dir(sid)
+    before_trash = _tree_files(trash_dir)
+
+    def flaky_write_meta(session_id, meta):
+        raise OSError("模拟还原写 meta 失败")
+
+    monkeypatch.setattr(store, "write_meta", flaky_write_meta)
+    with pytest.raises(SessionError):
+        store.restore_from_trash(sid)
+
+    assert not store.session_dir(sid).exists()
+    assert _tree_files(trash_dir) == before_trash
+    assert len(store.list_trash()) == 1
+
+
+def test_trash_restore_into_existing_rolls_back_when_meta_write_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path, title="归档还原失败")
+    store.archive_session(sid)
+    session_dir = store.session_dir(sid)
+    trash_dir = store.trash_session_dir(sid)
+    before_session = _tree_files(session_dir)
+    before_trash = _tree_files(trash_dir)
+
+    def flaky_write_meta(session_id, meta):
+        raise OSError("模拟归档还原写 meta 失败")
+
+    monkeypatch.setattr(store, "write_meta", flaky_write_meta)
+    with pytest.raises(SessionError):
+        store.restore_from_trash(sid)
+
+    assert _tree_files(session_dir) == before_session
+    assert _tree_files(trash_dir) == before_trash
+    assert store.read_meta(sid)["archived"] is True
+    assert len(store.list_trash()) == 1
+
+
+def test_trash_restore_into_existing_rejects_conflict_without_changes(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="还原冲突")
+    store.archive_session(sid)
+    session_dir = store.session_dir(sid)
+    (session_dir / "audio").mkdir(parents=True, exist_ok=True)
+    (session_dir / "audio" / "sys.wav").write_bytes(b"existing-material")
+    trash_dir = store.trash_session_dir(sid)
+    before_session = _tree_files(session_dir)
+    before_trash = _tree_files(trash_dir)
+    before_meta = store.read_meta(sid)
+
+    with pytest.raises(SessionError):
+        store.restore_from_trash(sid)
+
+    assert _tree_files(session_dir) == before_session
+    assert _tree_files(trash_dir) == before_trash
+    assert store.read_meta(sid) == before_meta
+    assert len(store.list_trash()) == 1
+
+
+def test_trash_list_legacy_manifest_defaults_and_actual_content_stats(tmp_path):
+    store = SessionStore(tmp_path)
+    meta = store.create_session(1_700_000_000_000, title="旧版归档")
+    sid = meta["id"]
+    meta["status"] = "stopped"
+    store.write_meta(sid, meta)
+    session_dir = store.session_dir(sid)
+    store.write_json(session_dir / "summary.json", ARCHIVE_SUMMARY)
+    archived_meta = store.read_meta(sid)
+    archived_meta["archived"] = True
+    archived_meta["archived_at"] = "2026-01-02T03:04:05+08:00"
+    store.write_meta(sid, archived_meta)
+
+    trash_dir = store.trash_session_dir(sid)
+    (trash_dir / "audio").mkdir(parents=True, exist_ok=True)
+    (trash_dir / "audio" / "sys.wav").write_bytes(b"RIFF-legacy")
+    (trash_dir / "report.html").write_bytes(b"<html>legacy</html>")
+    legacy_manifest = {
+        "session_id": sid,
+        "title": "旧版归档",
+        "archived_at": "2026-01-02T03:04:05+08:00",
+        "file_count": 99,
+        "size_bytes": 999999,
+        "files": [{"path": "stale.bin", "size": 1}],
+    }
+    store.write_json(trash_dir / "manifest.json", legacy_manifest)
+
+    entries = store.list_trash()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid
+    assert entry["session_deleted"] is False and entry["deleted"] is False
+    assert entry["deleted_at"] is None
+    assert entry["archived"] is True
+    assert entry["kind"] == "archived"
+    assert entry["archived_at"] == legacy_manifest["archived_at"]
+    assert entry["file_count"] == 2
+    assert entry["size_bytes"] == len(b"RIFF-legacy") + len(b"<html>legacy</html>")
+    assert {item["path"] for item in entry["files"]} == {"audio/sys.wav", "report.html"}
+
+    orphan = store.trash_dir / "legacy-no-manifest"
+    orphan.mkdir()
+    (orphan / "audio").mkdir()
+    (orphan / "audio" / "mic.wav").write_bytes(b"wav")
+    entries = store.list_trash()
+    orphan_entry = next(item for item in entries if item["session_id"] == "legacy-no-manifest")
+    assert orphan_entry["session_deleted"] is False
+    assert orphan_entry["kind"] == "archived"
+    assert orphan_entry["file_count"] == 1
+    assert orphan_entry["size_bytes"] == 3
+    assert isinstance(orphan_entry["archived_at"], str) and orphan_entry["archived_at"]
+
+    restored = store.restore_from_trash(sid)
+    assert "archived" not in restored and "archived_at" not in restored
+    assert (session_dir / "audio" / "sys.wav").read_bytes() == b"RIFF-legacy"
+    assert (session_dir / "report.html").read_bytes() == b"<html>legacy</html>"
+    assert not trash_dir.exists()
+
+
+def test_multiple_archive_restore_cycles_keep_files_and_counts(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="组合流程")
+    expected_paths = set(ARCHIVE_FILES) | {"meta.json", "summary.json", "summary.md"}
+    session_dir = store.session_dir(sid)
+
+    store.archive_session(sid)
+    store.delete_session(sid)
+    assert store.list_trash()[0]["file_count"] == len(expected_paths)
+    store.restore_from_trash(sid)
+    assert store.list_trash() == []
+    assert set(_tree_files(session_dir)) == expected_paths
+
+    store.archive_session(sid)
+    assert store.list_trash()[0]["file_count"] == len(ARCHIVE_FILES)
+    store.restore_from_trash(sid)
+    assert store.list_trash() == []
+    assert set(_tree_files(session_dir)) == expected_paths
+
+    store.delete_session(sid)
+    assert store.list_trash()[0]["file_count"] == len(expected_paths)
+    assert store.list_trash()[0]["session_deleted"] is True
+    store.restore_from_trash(sid)
+    assert store.list_trash() == []
+    assert set(_tree_files(session_dir)) == expected_paths
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+
+
+def test_restore_and_delete_reject_invalid_ids(tmp_path):
+    store = SessionStore(tmp_path)
+    for bad in ("../escape", "a/b", "", "bad id"):
+        with pytest.raises(SessionError):
+            store.restore_from_trash(bad)
+        with pytest.raises(SessionError):
+            store.delete_session(bad)

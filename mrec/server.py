@@ -22,7 +22,7 @@ from mrec.capture.audio_test import test_audio_device
 from mrec.capture.com import ensure_com_initialized
 from mrec.capture.devices import DeviceError, list_audio_devices
 from mrec.capture.service import RecorderService, ServiceError
-from mrec.core import ConfigError, ConfigManager, EventBus, SessionNotFound, SessionStore
+from mrec.core import ConfigError, ConfigManager, EventBus, SessionError, SessionNotFound, SessionStore
 from mrec.update import DEFAULT_REPO, UpdateChecker
 
 REPORT_FILES = {
@@ -131,6 +131,10 @@ def create_app(
     async def session_not_found_handler(_: Request, exc: SessionNotFound):
         return JSONResponse(status_code=404, content={"detail": str(exc) or "会话不存在"})
 
+    @app.exception_handler(SessionError)
+    async def session_error_handler(_: Request, exc: SessionError):
+        return JSONResponse(status_code=400, content={"detail": str(exc) or "会话操作失败"})
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(_: Request, exc: RequestValidationError):
         parts = []
@@ -200,6 +204,10 @@ def create_app(
     @app.delete("/api/trash")
     def api_clear_trash() -> dict[str, Any]:
         return {"ok": True, "removed": service.clear_trash()}
+
+    @app.post("/api/trash/{session_id}/restore")
+    def api_restore_trash(session_id: str) -> dict[str, Any]:
+        return {"ok": True, "session": service.restore_from_trash(session_id)}
 
     @app.post("/api/sessions/{session_id}/process")
     def api_process(session_id: str) -> dict[str, Any]:

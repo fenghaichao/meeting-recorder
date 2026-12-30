@@ -104,7 +104,7 @@
     deleteBusyId: '',
     archiveBusyId: '',
     importBusy: false,
-    trash: { entries: [], loaded: false, loading: false, error: null, seq: 0, clearing: false },
+    trash: { entries: [], loaded: false, loading: false, error: null, seq: 0, clearing: false, restoreBusyId: '' },
     update: { result: null, checking: false, dismissed: false },
     titleDraft: '',
     lastNotifiedStartId: null,
@@ -1962,7 +1962,7 @@
             }, icon('archive'), state.archiveBusyId === id ? '归档中…' : '归档'),
             el('button', {
               class: 'btn btn-sm btn-danger', type: 'button', disabled: !deleteOk,
-              attrs: { title: deleteOk ? (archived ? '永久删除这场已归档会话（不影响回收站）' : '永久删除这场会话') : (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') },
+              attrs: { title: deleteOk ? (archived ? '将这场已归档会话移入回收站，可在回收站还原' : '将这场会话移入回收站，可在回收站还原') : (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') },
               on: { click: () => confirmDeleteSession(meta) },
             }, icon('trash'), state.deleteBusyId === id ? '删除中…' : '删除'),
           ),
@@ -2011,17 +2011,18 @@
     const title = String(meta.title || '未命名会议');
     const archived = Boolean(meta.archived);
     openConfirmModal({
-      kicker: 'DELETE SESSION',
-      title: archived ? '永久删除这场已归档会话？' : '永久删除这场会话？',
-      confirmLabel: '永久删除',
+      kicker: 'MOVE TO TRASH',
+      title: archived ? '将这场已归档会话移入回收站？' : '将这场会话移入回收站？',
+      confirmLabel: '移入回收站',
+      confirmIcon: 'trash',
       cancelLabel: '保留会话',
       body: [
-        el('p', {}, '即将删除 ', el('strong', { text: title }), '。'),
+        el('p', {}, '即将把 ', el('strong', { text: title }), ' 移入回收站。'),
         el('p', { class: 'field-hint', text: `会话编号：${meta.id}` }),
         el('div', { class: 'modal-warn' }, icon('alert'), el('span', {
           text: archived
-            ? '将永久删除这场已归档会话剩余的元数据与智能纪要，且无法恢复。回收站中已移出的素材不会被删除，仍可在回收站中清空。'
-            : '将永久删除这场会话的音频、截图、逐字稿、纪要、报告与缓存文件，且无法恢复。',
+            ? '会话将移入回收站，可在回收站还原；已归档移出的素材与会话剩余的元数据、智能纪要会合并为同一个回收站条目，清空回收站后才会永久删除。'
+            : '会话将移入回收站，可在回收站还原；音频、截图、逐字稿、纪要、报告与缓存文件都会保留在回收站中，清空回收站后才会永久删除。',
         })),
       ],
       onConfirm: async () => {
@@ -2029,15 +2030,17 @@
         refreshActionViews();
         try {
           await apiDelete(`/api/sessions/${encodeURIComponent(meta.id)}`);
-          toast('会话已永久删除。', 'success');
+          toast('会话已移入回收站', 'success');
           if (state.route.name === 'detail' && state.route.id === meta.id) {
             state.detail = null;
             navigate('#/sessions');
           }
           await refreshState({ silent: true, force: true });
           await refreshSessions({ silent: true });
+          await refreshTrash({ silent: true });
           if (state.route.name === 'history') renderHistoryList();
           if (state.route.name === 'dashboard') updateDashboard();
+          if (state.route.name === 'trash') renderTrashList();
         } catch (error) {
           notifyErrorOnce(error && error.message ? error.message : '删除失败，请稍后重试。');
         } finally {
@@ -2139,7 +2142,7 @@
       el('div', { class: 'page-head-copy' },
         el('span', { class: 'kicker', text: 'TRASH / 回收站' }),
         el('h1', { class: 'page-title' }, '回收站', el('span', { class: 'title-dot', text: '.' })),
-        el('p', { class: 'page-lede', text: '归档会话时移出的音频、截图、逐字稿与报告等原始素材暂存在这里；清空后不可恢复。' }),
+        el('p', { class: 'page-lede', text: '删除的会话与归档时移出的音频、截图、逐字稿、报告等文件暂存在这里；可以逐条还原，也可以清空回收站永久删除。' }),
       ),
       el('div', { class: 'head-actions' },
         el('button', {
@@ -2156,7 +2159,7 @@
     );
     const toolbar = el('div', { class: 'toolbar card trash-toolbar' },
       el('div', { class: 'trash-toolbar-note' }, icon('archive'),
-        el('span', { text: '按归档会话分组展示；清空回收站只删除这里的素材，不影响历史会话中保留的智能纪要。' })),
+        el('span', { text: '删除的会话与归档移出的内容按会话暂存在这里，可随时还原；清空回收站会永久删除这里的全部内容，且不影响历史会话中保留的智能纪要。' })),
       el('div', { class: 'toolbar-stats', id: 'trash-stats', attrs: { 'aria-live': 'polite' } }),
     );
     appendChildren(view, [head, toolbar, el('div', { id: 'trash-list' })]);
@@ -2173,7 +2176,7 @@
       const totalBytes = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.size_bytes) || 0), 0);
       const totalFiles = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.file_count) || 0), 0);
       stats.append(
-        el('span', { class: 'toolbar-stat' }, el('strong', { text: String(entries.length) }), '组归档'),
+        el('span', { class: 'toolbar-stat' }, el('strong', { text: String(entries.length) }), '个条目'),
         el('span', { class: 'toolbar-stat' }, el('strong', { text: String(totalFiles) }), '个文件'),
         el('span', { class: 'toolbar-stat' }, el('strong', { text: formatBytes(totalBytes) }), '占用'),
       );
@@ -2198,7 +2201,7 @@
       container.appendChild(el('section', { class: 'card empty-state' },
         el('span', { class: 'empty-art' }, icon('trash', 'icon icon-lg')),
         el('h2', { class: 'empty-title', text: '回收站是空的' }),
-        el('p', { class: 'empty-text', text: '归档会话时，原始音频、截图、逐字稿与报告等文件会移到这里。当前没有需要清理的内容。' }),
+        el('p', { class: 'empty-text', text: '删除的会话或归档移出的素材会暂存在这里，可随时还原。当前没有需要清理的内容。' }),
         el('div', { class: 'empty-actions' }, el('a', { class: 'btn btn-ghost', href: '#/sessions' }, icon('history'), '回到历史会话')),
       ));
       return;
@@ -2211,26 +2214,76 @@
       const sizeBytes = Math.max(0, Number(entry.size_bytes) || 0);
       const files = Array.isArray(entry.files) ? entry.files : [];
       const preview = files.slice(0, 4).map((item) => (item && item.path ? String(item.path) : '')).filter(Boolean).join('、');
+      const sessionDeleted = Boolean(entry.session_deleted || entry.deleted || entry.kind === 'deleted');
+      const sourceLabel = sessionDeleted ? '已删除' : '归档移出';
+      const deletedAt = entry.deleted_at || null;
+      const archivedAt = entry.archived_at || null;
+      const timeText = sessionDeleted
+        ? `删除于 ${formatDateTime(deletedAt || archivedAt)}`
+        : `归档于 ${formatDateTime(archivedAt)}`;
+      const restoreBusy = Boolean(state.trash.restoreBusyId);
+      const restoring = state.trash.restoreBusyId === id;
+      const restoreButton = el('button', {
+        class: 'btn btn-sm btn-primary trash-restore-btn', type: 'button',
+        disabled: restoreBusy || state.trash.clearing,
+        attrs: {
+          title: restoreBusy && !restoring
+            ? '正在还原其他条目，请稍候'
+            : (sessionDeleted ? '还原这场会话到历史会话' : '把归档移出的素材还原回这场会话'),
+        },
+        on: { click: () => restoreTrashEntry(entry) },
+      }, icon('refresh'), restoring ? '还原中…' : '还原');
       list.appendChild(el('article', { class: 'card trash-row', dataset: { sessionId: id } },
         el('div', { class: 'trash-row-main' },
-          el('span', { class: 'trash-row-icon' }, icon('archive')),
+          el('span', { class: 'trash-row-icon' }, icon(sessionDeleted ? 'trash' : 'archive')),
           el('div', { class: 'trash-row-body' },
             el('div', { class: 'trash-row-title-line' },
               el('h2', { class: 'trash-row-title', text: title }),
+              el('span', { class: `chip ${sessionDeleted ? 'chip-red' : 'chip-amber'}` }, sourceLabel),
               el('span', { class: 'chip' }, `${fileCount} 个文件`),
               el('span', { class: 'chip chip-mono', text: formatBytes(sizeBytes) }),
             ),
             el('div', { class: 'trash-row-id', text: `原会话 ID · ${id}` }),
             el('div', { class: 'trash-row-stats' },
-              el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: `归档于 ${formatDateTime(entry.archived_at)}` })),
-              el('span', { class: 'session-stat' }, icon('history'), el('span', { text: '智能纪要仍保留在历史会话' })),
+              el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: timeText })),
+              el('span', { class: 'session-stat' }, icon('history'), el('span', {
+                text: sessionDeleted
+                  ? (entry.archived ? '已删除 · 含归档移出素材' : '已从历史会话删除，可完整还原')
+                  : '智能纪要仍保留在历史会话',
+              })),
             ),
             preview ? el('div', { class: 'trash-row-files', text: `包含：${preview}${files.length > 4 ? ` 等 ${files.length} 个文件` : ''}` }) : null,
           ),
         ),
+        el('div', { class: 'trash-row-actions' }, restoreButton),
       ));
     });
     container.appendChild(list);
+  }
+
+  async function restoreTrashEntry(entry) {
+    const id = String(entry && entry.session_id || '');
+    if (!id || state.trash.restoreBusyId || state.trash.clearing) return;
+    state.trash.restoreBusyId = id;
+    renderTrashList();
+    try {
+      const result = await apiPost(`/api/trash/${encodeURIComponent(id)}/restore`);
+      const session = result && result.session && typeof result.session === 'object' ? result.session : null;
+      const restoredId = session && session.id ? String(session.id) : id;
+      toast('会话已从回收站还原', 'success');
+      await refreshState({ silent: true, force: true });
+      await refreshSessions({ silent: true });
+      await refreshTrash({ silent: true });
+      if (state.route.name === 'trash') renderTrashList();
+      if (state.route.name === 'history') renderHistoryList();
+      if (state.route.name === 'dashboard') updateDashboard();
+      if (state.route.name === 'detail' && state.route.id === restoredId) await loadDetail(restoredId, { silent: true });
+    } catch (error) {
+      notifyErrorOnce(error && error.message ? error.message : '还原失败，请稍后重试。');
+    } finally {
+      state.trash.restoreBusyId = '';
+      if (state.route.name === 'trash') renderTrashList();
+    }
   }
 
   function confirmClearTrash() {
@@ -2249,9 +2302,9 @@
       cancelLabel: '保留回收站',
       confirmTone: 'danger',
       body: [
-        el('p', {}, '回收站中有 ', el('strong', { text: `${entries.length} 组归档会话` }), `，共 ${totalFiles} 个文件。`),
+        el('p', {}, '回收站中有 ', el('strong', { text: `${entries.length} 个条目` }), `，共 ${totalFiles} 个文件。`),
         el('div', { class: 'modal-warn' }, icon('alert'), el('span', {
-          text: '将永久删除回收站中的全部文件，清空后无法恢复；此操作不会影响历史会话中保留的智能纪要。',
+          text: '将永久删除回收站中的全部文件（包括已删除会话与归档移出素材），清空后无法恢复；此操作不会影响历史会话中仍保留的智能纪要。',
         })),
       ],
       onConfirm: async () => {
@@ -2260,7 +2313,7 @@
         try {
           const result = await apiDelete('/api/trash');
           const removed = result && Number.isFinite(Number(result.removed)) ? Number(result.removed) : entries.length;
-          toast(removed > 0 ? `回收站已清空（移除 ${removed} 组归档）。` : '回收站已清空。', 'success');
+          toast(removed > 0 ? `回收站已清空（移除 ${removed} 个条目）。` : '回收站已清空。', 'success');
           await refreshTrash({ silent: true });
         } catch (error) {
           notifyErrorOnce(error && error.message ? error.message : '清空回收站失败，请稍后重试。');
@@ -2844,7 +2897,7 @@
     const deleteDisabled = !canDeleteSession(meta) || busy;
     const deleteButton = el('button', {
       class: 'btn btn-danger', type: 'button', id: 'detail-delete-btn', disabled: deleteDisabled,
-      attrs: { title: deleteDisabled ? (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') : (archived ? '永久删除这场已归档会话（不影响回收站）' : '永久删除这场会话') },
+      attrs: { title: deleteDisabled ? (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') : (archived ? '将这场已归档会话移入回收站，可在回收站还原' : '将这场会话移入回收站，可在回收站还原') },
       on: { click: () => confirmDeleteSession(meta) },
     }, icon('trash'), state.deleteBusyId === meta.id ? '正在删除…' : '删除');
     if (archived) {

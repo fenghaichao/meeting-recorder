@@ -3273,9 +3273,21 @@ code, kbd, pre {
 }
 .trash-toolbar-note .icon { width: 15px; height: 15px; margin-top: 4px; flex: 0 0 auto; color: var(--muted-light); }
 .trash-list { display: flex; flex-direction: column; gap: 11px; }
-.trash-row { padding: 17px 19px; border-radius: 17px; transition: border-color 0.18s ease, box-shadow 0.18s ease; }
+.trash-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 17px 19px;
+  border-radius: 17px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
 .trash-row:hover { border-color: rgba(28, 42, 36, 0.24); box-shadow: var(--shadow-sm); }
-.trash-row-main { display: flex; align-items: flex-start; gap: 13px; min-width: 0; }
+.trash-row-main { display: flex; align-items: flex-start; gap: 13px; min-width: 0; flex: 1 1 320px; }
+.trash-row-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.trash-row-actions .btn { min-height: 32px; padding: 5px 11px; font-size: 12px; border-radius: 9px; }
+.trash-row-actions .btn .icon { width: 13px; height: 13px; }
 .trash-row-icon {
   width: 38px;
   height: 38px;
@@ -3304,4 +3316,5 @@ code, kbd, pre {
 @media (max-width: 720px) {
   .archived-summary { padding: 17px 14px; }
   .trash-row { padding: 14px 13px; }
+  .trash-row-actions { width: 100%; justify-content: flex-end; }
 }

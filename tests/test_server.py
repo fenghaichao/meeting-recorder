@@ -679,6 +679,20 @@ def test_archive_api_success_detail_and_delete_semantics(app_env):
     assert entries[0]["session_id"] == sid
     assert entries[0]["title"] == "归档会议"
     assert entries[0]["archived_at"] == session["archived_at"]
+    assert entries[0]["session_deleted"] is True and entries[0]["deleted"] is True
+    assert entries[0]["archived"] is True
+    assert entries[0]["kind"] == "deleted"
+    assert isinstance(entries[0]["deleted_at"], str) and entries[0]["deleted_at"]
+    assert entries[0]["file_count"] == 13
+    assert {"meta.json", "summary.json", "summary.md"} <= {item["path"] for item in entries[0]["files"]}
+    merged_manifest = json.loads((store.trash_session_dir(sid) / "manifest.json").read_text(encoding="utf-8"))
+    assert merged_manifest["session_deleted"] is True
+    assert merged_manifest["archived_at"] == session["archived_at"]
+    assert merged_manifest["deleted_at"] == entries[0]["deleted_at"]
+    assert merged_manifest["file_count"] == 13
+    assert merged_manifest["size_bytes"] == entries[0]["size_bytes"] == sum(
+        item["size"] for item in merged_manifest["files"]
+    )
 
 
 def test_archive_api_accepts_markdown_only_summary_and_detail_falls_back(app_env):
@@ -761,15 +775,35 @@ def test_trash_api_list_fields_clear_idempotent_and_sessions_untouched(app_env):
         entry = by_id[sid]
         assert entry["title"] == title
         assert isinstance(entry["archived_at"], str) and entry["archived_at"]
+        assert entry["session_deleted"] is False and entry["deleted"] is False
+        assert entry["deleted_at"] is None
+        assert entry["archived"] is True
+        assert entry["kind"] == "archived"
         assert isinstance(entry["file_count"], int) and entry["file_count"] == 10
         assert isinstance(entry["size_bytes"], int) and entry["size_bytes"] > 0
         manifest = json.loads((store.trash_session_dir(sid) / "manifest.json").read_text(encoding="utf-8"))
         assert entry["file_count"] == manifest["file_count"] == len(manifest["files"])
         assert entry["size_bytes"] == manifest["size_bytes"] == sum(item["size"] for item in manifest["files"])
 
+    archived_at_sid1 = by_id[sid1]["archived_at"]
     assert client.delete(f"/api/sessions/{sid1}").status_code == 200
     after_delete = client.get("/api/trash").json()["entries"]
+    assert len(after_delete) == 2
     assert {entry["session_id"] for entry in after_delete} == {sid1, sid2}
+    merged = next(entry for entry in after_delete if entry["session_id"] == sid1)
+    untouched = next(entry for entry in after_delete if entry["session_id"] == sid2)
+    assert merged["session_deleted"] is True and merged["deleted"] is True
+    assert merged["archived"] is True
+    assert merged["archived_at"] == archived_at_sid1
+    assert isinstance(merged["deleted_at"], str) and merged["deleted_at"]
+    assert merged["kind"] == "deleted"
+    assert merged["file_count"] == 13
+    assert {"meta.json", "summary.json", "summary.md", "audio/sys.wav"} <= {
+        item["path"] for item in merged["files"]
+    }
+    assert untouched["session_deleted"] is False
+    assert untouched["kind"] == "archived"
+    assert untouched["file_count"] == 10
 
     cleared = client.delete("/api/trash")
     assert cleared.status_code == 200
@@ -790,6 +824,355 @@ def test_trash_api_list_fields_clear_idempotent_and_sessions_untouched(app_env):
     assert client.get("/api/trash").json() == {"entries": []}
 
 
+def test_delete_moves_to_trash_and_restore_api_roundtrip(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="可还原会话")
+    before = _tree_files(directory)
+    before_meta = store.read_meta(sid)
+    assert client.get(f"/api/sessions/{sid}").status_code == 200
+
+    deleted = client.delete(f"/api/sessions/{sid}")
+
+    assert deleted.status_code == 200 and deleted.json() == {"ok": True}
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert all(item["id"] != sid for item in client.get("/api/sessions").json()["sessions"])
+    assert not directory.exists()
+    entries = client.get("/api/trash").json()["entries"]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid
+    assert entry["title"] == "可还原会话"
+    assert entry["session_deleted"] is True and entry["deleted"] is True
+    assert entry["kind"] == "deleted"
+    assert isinstance(entry["deleted_at"], str) and entry["deleted_at"]
+    assert entry["file_count"] == len(before)
+    assert entry["size_bytes"] == sum(len(content) for content in before.values())
+    assert sorted(item["path"] for item in entry["files"]) == sorted(before)
+    trash_dir = store.trash_session_dir(sid)
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["title"] == "可还原会话"
+    assert manifest["session_deleted"] is True
+    assert manifest["deleted_at"] == entry["deleted_at"]
+    assert manifest["archived"] is False
+    assert manifest["archived_at"] is None
+    assert manifest["file_count"] == len(before)
+    assert manifest["size_bytes"] == entry["size_bytes"]
+    assert sorted(item["path"] for item in manifest["files"]) == sorted(before)
+
+    restored = client.post(f"/api/trash/{sid}/restore")
+
+    assert restored.status_code == 200
+    body = restored.json()
+    assert body["ok"] is True
+    session = body["session"]
+    assert session["id"] == sid
+    assert session["title"] == "可还原会话"
+    assert "archived" not in session and "archived_at" not in session
+    assert session["updated_at"]
+    assert {k: v for k, v in session.items() if k != "updated_at"} == {
+        k: v for k, v in before_meta.items() if k != "updated_at"
+    }
+    assert not trash_dir.exists()
+    assert client.get("/api/trash").json() == {"entries": []}
+    restored_files = _tree_files(directory)
+    assert {k: v for k, v in restored_files.items() if k != "meta.json"} == {
+        k: v for k, v in before.items() if k != "meta.json"
+    }
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["id"] == sid
+    assert detail["summary"] == ARCHIVE_SUMMARY
+    assert detail["summary_md"].startswith("# 会议纪要")
+    assert detail["reports"]["html"] is True
+    assert detail["reports"]["export_html"] is True
+    assert detail["frames"] == [{"ts": 0, "id": "0001"}]
+    assert detail["transcript"]["segments"][0]["text"] == "你好"
+    assert detail["pipeline"] == {"status": "done"}
+    report = client.get(f"/api/sessions/{sid}/report")
+    assert report.status_code == 200 and "report" in report.text
+    assert client.get(f"/api/sessions/{sid}/audio/sys.wav").content == b"RIFF-sys"
+    assert client.get(f"/api/sessions/{sid}/frames/0001_000001.jpg").content == b"jpeg-1"
+    processed = client.post(f"/api/sessions/{sid}/process")
+    assert processed.status_code == 200
+    service.wait_for_processing(5)
+    assert client.get(f"/api/sessions/{sid}").json()["meta"]["status"] == "done"
+    assert client.post(f"/api/trash/{sid}/restore").status_code == 404
+    assert client.post("/api/trash/no-such-session/restore").status_code == 404
+    assert client.post("/api/trash/bad%20id/restore").status_code == 400
+
+
+@pytest.mark.parametrize("status", ["recording", "paused", "processing"])
+def test_delete_rejects_active_statuses_without_changes(app_env, status):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title=f"活跃删除-{status}")
+    meta = store.read_meta(sid)
+    meta["status"] = status
+    store.write_meta(sid, meta)
+    before = _tree_files(directory)
+    trash_before = _tree_files(store.trash_dir)
+
+    response = client.delete(f"/api/sessions/{sid}")
+
+    assert response.status_code == 409
+    assert _tree_files(directory) == before
+    assert _tree_files(store.trash_dir) == trash_before
+    assert store.list_trash() == []
+    assert store.read_meta(sid)["status"] == status
+
+
+def test_archived_delete_merges_single_trash_entry_and_restores_full_session_api(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="归档后删除")
+    archived_response = client.post(f"/api/sessions/{sid}/archive")
+    assert archived_response.status_code == 200
+    archived_at = archived_response.json()["session"]["archived_at"]
+    assert sorted(path.name for path in directory.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+
+    deleted = client.delete(f"/api/sessions/{sid}")
+
+    assert deleted.status_code == 200 and deleted.json() == {"ok": True}
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert not directory.exists()
+    entries = client.get("/api/trash").json()["entries"]
+    assert len(entries) == 1
+    entry = entries[0]
+    expected_paths = {
+        "audio/sys.wav",
+        "frames/0001_000001.jpg",
+        "cache/nested/a.json",
+        "transcript.json",
+        "frames_ai.json",
+        "frames.jsonl",
+        "marks.jsonl",
+        "pipeline.json",
+        "report.html",
+        "export.html",
+        "meta.json",
+        "summary.json",
+        "summary.md",
+    }
+    assert entry["session_id"] == sid
+    assert entry["title"] == "归档后删除"
+    assert entry["archived_at"] == archived_at
+    assert isinstance(entry["deleted_at"], str) and entry["deleted_at"]
+    assert entry["session_deleted"] is True and entry["deleted"] is True
+    assert entry["archived"] is True
+    assert entry["kind"] == "deleted"
+    assert {item["path"] for item in entry["files"]} == expected_paths
+    assert entry["file_count"] == len(expected_paths)
+    trash_dir = store.trash_session_dir(sid)
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["archived_at"] == archived_at
+    assert manifest["session_deleted"] is True
+    assert manifest["deleted_at"] == entry["deleted_at"]
+    assert manifest["file_count"] == len(expected_paths)
+    assert manifest["size_bytes"] == entry["size_bytes"] == sum(item["size"] for item in manifest["files"])
+    for rel in ("meta.json", "summary.json", "summary.md", "audio/sys.wav", "report.html"):
+        assert (trash_dir / rel).is_file()
+    assert store.read_json(trash_dir / "summary.json") == ARCHIVE_SUMMARY
+
+    restored = client.post(f"/api/trash/{sid}/restore")
+
+    assert restored.status_code == 200
+    session = restored.json()["session"]
+    assert session["id"] == sid
+    assert "archived" not in session and "archived_at" not in session
+    assert store.read_meta(sid)["status"] == "stopped"
+    assert not trash_dir.exists()
+    assert client.get("/api/trash").json() == {"entries": []}
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"].get("archived") is not True
+    assert "archived_at" not in detail["meta"]
+    assert detail["summary"] == ARCHIVE_SUMMARY
+    assert detail["summary_md"].startswith("# 会议纪要")
+    assert detail["reports"]["html"] is True
+    assert detail["transcript"]["segments"][0]["text"] == "你好"
+    assert detail["pipeline"] == {"status": "done"}
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 200
+    assert client.get(f"/api/sessions/{sid}/audio/sys.wav").content == b"RIFF-sys"
+    assert client.get(f"/api/sessions/{sid}/frames/0001_000001.jpg").content == b"jpeg-1"
+    processed = client.post(f"/api/sessions/{sid}/process")
+    assert processed.status_code == 200
+    service.wait_for_processing(5)
+    assert client.get(f"/api/sessions/{sid}").json()["meta"]["status"] == "done"
+    assert client.post(f"/api/trash/{sid}/restore").status_code == 404
+
+
+def test_archived_session_direct_restore_api(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="归档直接还原")
+    archive = client.post(f"/api/sessions/{sid}/archive")
+    assert archive.status_code == 200
+    assert sorted(path.name for path in directory.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+    trash_dir = store.trash_session_dir(sid)
+    assert (trash_dir / "audio" / "sys.wav").is_file()
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["archived"] is True
+    assert detail["frames"] == [] and detail["transcript"] is None
+    assert client.post(f"/api/sessions/{sid}/process").status_code == 409
+
+    restored = client.post(f"/api/trash/{sid}/restore")
+
+    assert restored.status_code == 200
+    session = restored.json()["session"]
+    assert session["id"] == sid
+    assert "archived" not in session and "archived_at" not in session
+    assert not trash_dir.exists()
+    assert client.get("/api/trash").json() == {"entries": []}
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"].get("archived") is not True
+    assert "archived_at" not in detail["meta"]
+    assert detail["summary"] == ARCHIVE_SUMMARY
+    assert detail["summary_md"].startswith("# 会议纪要")
+    assert detail["reports"]["html"] is True
+    assert detail["transcript"]["segments"][0]["text"] == "你好"
+    assert detail["frames"] == [{"ts": 0, "id": "0001"}]
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 200
+    assert client.get(f"/api/sessions/{sid}/audio/sys.wav").content == b"RIFF-sys"
+    processed = client.post(f"/api/sessions/{sid}/process")
+    assert processed.status_code == 200
+    service.wait_for_processing(5)
+    assert client.get(f"/api/sessions/{sid}").json()["meta"]["status"] == "done"
+
+
+def test_clear_trash_then_delete_archived_restore_keeps_archived_minutes_only_api(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="清空后删除归档")
+    archived = client.post(f"/api/sessions/{sid}/archive").json()["session"]
+    archived_at = archived["archived_at"]
+    cleared = client.delete("/api/trash")
+    assert cleared.status_code == 200 and cleared.json()["removed"] == 1
+    assert client.get("/api/trash").json() == {"entries": []}
+
+    deleted = client.delete(f"/api/sessions/{sid}")
+
+    assert deleted.status_code == 200 and deleted.json() == {"ok": True}
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert not directory.exists()
+    entries = client.get("/api/trash").json()["entries"]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid
+    assert entry["session_deleted"] is True
+    assert entry["archived"] is True
+    assert entry["archived_at"] == archived_at
+    assert entry["kind"] == "deleted"
+    assert entry["file_count"] == 3
+    assert {item["path"] for item in entry["files"]} == {"meta.json", "summary.json", "summary.md"}
+    trash_dir = store.trash_session_dir(sid)
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["archived_at"] == archived_at
+    assert manifest["session_deleted"] is True
+    assert manifest["deleted_at"] == entry["deleted_at"]
+    assert manifest["file_count"] == 3
+
+    restored = client.post(f"/api/trash/{sid}/restore")
+
+    assert restored.status_code == 200
+    session = restored.json()["session"]
+    assert session["id"] == sid
+    assert session["archived"] is True
+    assert session["archived_at"] == archived_at
+    assert sorted(path.name for path in directory.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+    assert not trash_dir.exists()
+    assert client.get("/api/trash").json() == {"entries": []}
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["meta"]["archived"] is True
+    assert detail["meta"]["archived_at"] == archived_at
+    assert detail["summary"] == ARCHIVE_SUMMARY
+    assert detail["summary_md"].startswith("# 会议纪要")
+    assert detail["frames"] == []
+    assert detail["reports"]["html"] is False
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 404
+    assert client.post(f"/api/sessions/{sid}/process").status_code == 409
+    assert client.post(f"/api/sessions/{sid}/archive").status_code == 409
+
+
+def test_restore_conflict_rejected_without_changes_api(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="还原冲突")
+    assert client.post(f"/api/sessions/{sid}/archive").status_code == 200
+    (directory / "audio").mkdir(parents=True, exist_ok=True)
+    (directory / "audio" / "sys.wav").write_bytes(b"existing-audio")
+    before_session = _tree_files(directory)
+    before_trash = _tree_files(store.trash_session_dir(sid))
+    meta_before = store.read_meta(sid)
+
+    response = client.post(f"/api/trash/{sid}/restore")
+
+    assert 400 <= response.status_code < 500
+    assert "冲突" in response.json()["detail"]
+    assert _tree_files(directory) == before_session
+    assert _tree_files(store.trash_session_dir(sid)) == before_trash
+    assert store.read_meta(sid) == meta_before
+    assert len(client.get("/api/trash").json()["entries"]) == 1
+
+
+def test_restore_failure_rolls_back_via_api(app_env, monkeypatch):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="还原失败回滚")
+    assert client.delete(f"/api/sessions/{sid}").status_code == 200
+    trash_dir = store.trash_session_dir(sid)
+    before_trash = _tree_files(trash_dir)
+    original_move = SessionStore._move_entry
+    calls = {"count": 0}
+
+    def flaky_move(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟还原移动失败")
+        return original_move(source, destination)
+
+    monkeypatch.setattr(SessionStore, "_move_entry", staticmethod(flaky_move))
+
+    response = client.post(f"/api/trash/{sid}/restore")
+
+    assert 400 <= response.status_code < 500
+    assert calls["count"] == 2
+    assert not directory.exists()
+    assert _tree_files(trash_dir) == before_trash
+    entries = client.get("/api/trash").json()["entries"]
+    assert len(entries) == 1 and entries[0]["session_id"] == sid
+
+
+def test_trash_legacy_manifest_compat_and_restore_api(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="旧版归档条目")
+    assert client.post(f"/api/sessions/{sid}/archive").status_code == 200
+    archived_at = store.read_meta(sid)["archived_at"]
+    trash_dir = store.trash_session_dir(sid)
+    manifest_path = trash_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    legacy = {key: manifest[key] for key in ("session_id", "title", "archived_at", "file_count", "size_bytes", "files")}
+    legacy["file_count"] = 999
+    legacy["size_bytes"] = 999999
+    manifest_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    entries = client.get("/api/trash").json()["entries"]
+
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["session_id"] == sid
+    assert entry["session_deleted"] is False and entry["deleted"] is False
+    assert entry["deleted_at"] is None
+    assert entry["archived"] is True
+    assert entry["kind"] == "archived"
+    assert entry["archived_at"] == archived_at
+    assert entry["file_count"] == 10
+    assert entry["size_bytes"] == sum((trash_dir / item["path"]).stat().st_size for item in entry["files"])
+
+    restored = client.post(f"/api/trash/{sid}/restore")
+
+    assert restored.status_code == 200
+    session = restored.json()["session"]
+    assert session["id"] == sid
+    assert "archived" not in session and "archived_at" not in session
+    assert client.get("/api/trash").json() == {"entries": []}
+    assert (directory / "audio" / "sys.wav").read_bytes() == b"RIFF-sys"
+    assert client.get(f"/api/sessions/{sid}").json()["reports"]["html"] is True
+
+
 def test_frontend_archive_and_trash_structure():
     static = Path(__file__).resolve().parents[1] / "mrec" / "web" / "static"
     index = (static / "index.html").read_text(encoding="utf-8")
@@ -801,16 +1184,29 @@ def test_frontend_archive_and_trash_structure():
         "function canArchiveSession",
         "function confirmArchiveSession",
         "function confirmClearTrash",
+        "function restoreTrashEntry",
         "function renderTrash",
         "trash: '回收站'",
         "`/api/sessions/${encodeURIComponent(meta.id)}/archive`",
+        "`/api/trash/${encodeURIComponent(id)}/restore`",
         "apiDelete('/api/trash')",
         "apiGet('/api/trash')",
+        "confirmLabel: '移入回收站'",
+        "移入回收站，可在回收站还原",
+        "会话已移入回收站",
+        "会话已从回收站还原",
+        "已删除",
+        "归档移出",
+        "restoreBusyId",
+        "还原中…",
+        "暂存在这里，可随时还原",
         "已归档",
         "仅保留智能纪要",
         "清空回收站",
     ):
         assert needle in app, needle
+    assert "state.trash.restoreBusyId" in app
+    assert "disabled: restoreBusy || state.trash.clearing" in app
     segment = app[app.index("function renderHistoryList"):app.index("function refreshActionViews")]
     actions = segment[segment.index("class: 'session-row-actions'"):]
     assert actions.index("'打开'") < actions.index("'报告'") < actions.index("processLabel") < actions.index("归档中…") < actions.index("删除中…")
