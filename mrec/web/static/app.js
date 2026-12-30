@@ -3492,8 +3492,8 @@
       hint: role === 'asr' ? '5–3600 秒；开启整段分离时超时按 3600 秒生效。' : '5–900 秒。',
     });
     if (role === 'asr') {
-      const diarizeToggle = $(`#${prefix}-diarize_mixed`, card);
-      const timeoutInput = $(`#${prefix}-timeout_s`, card);
+      const diarizeToggle = $(`#${prefix}-diarize_mixed`, grid);
+      const timeoutInput = $(`#${prefix}-timeout_s`, grid);
       if (diarizeToggle && timeoutInput) {
         diarizeToggle.addEventListener('change', () => {
           if (!diarizeToggle.checked) return;

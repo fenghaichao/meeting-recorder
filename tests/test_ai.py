@@ -324,6 +324,56 @@ def test_role_connection_probe_never_raises() -> None:
     assert missing["ok"] is False and "base_url" in missing["message"]
 
 
+def test_role_connection_probe_ignores_diarize_mixed_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mrec.ai.probe as probe_mod
+
+    seen: list[float] = []
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(200, json={"text": "", "segments": []})
+
+    class RecordingClient(OpenAICompatibleClient):
+        def __init__(self, role: Any, **kwargs: Any):
+            super().__init__(role, **kwargs)
+            seen.append(self.timeout_s)
+
+    monkeypatch.setattr(probe_mod, "OpenAICompatibleClient", RecordingClient)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        result = probe_role_connection(
+            "asr",
+            {
+                "base_url": "http://asr.local:8000/v1",
+                "api_key": "local",
+                "model": "paraformer",
+                "protocol": "openai",
+                "diarize_mixed": True,
+                "timeout_s": 3600,
+            },
+            http_client=http_client,
+        )
+    assert result["ok"] is True
+    assert seen == [30.0]
+    assert bodies and b'name="spk"' not in bodies[0]
+
+    direct = OpenAICompatibleClient(
+        {
+            "base_url": "http://asr.local:8000/v1",
+            "api_key": "local",
+            "model": "paraformer",
+            "protocol": "openai",
+            "diarize_mixed": True,
+            "timeout_s": 180,
+        },
+        role_name="asr",
+    )
+    try:
+        assert direct.timeout_s == 3600.0
+    finally:
+        direct.close()
+
+
 # ---------------------------------------------------------------------------
 # 缓存、切片与文本处理
 # ---------------------------------------------------------------------------

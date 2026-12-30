@@ -48,6 +48,8 @@ def test_role_connection(
             raise AIError("角色配置必须是映射", retryable=False)
         probe_cfg = dict(cfg)
         probe_cfg["max_retries"] = 0
+        # 连接测试只发 0.5 秒静音且不传 spk，不需要整段分离的 3600 秒超时兜底。
+        probe_cfg.pop("diarize_mixed", None)
         try:
             configured_timeout = float(probe_cfg.get("timeout_s") or 30.0)
         except (TypeError, ValueError):
