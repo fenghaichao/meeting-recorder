@@ -161,11 +161,29 @@ def status_info(status: str) -> tuple[str, str]:
     return (status or "未知"), "unknown"
 
 
+_SPK_SPEAKER_RE = re.compile(r"spk(\d+)")
+SPEAKER_PALETTE_SIZE = 6
+
+
+def speaker_diarize_index(speaker: str) -> int | None:
+    """把 ``spk<n>`` 映射到循环色板下标；不是说话人分离标签时返回 None。"""
+    match = _SPK_SPEAKER_RE.fullmatch((speaker or "").strip())
+    if not match:
+        return None
+    return int(match.group(1)) % SPEAKER_PALETTE_SIZE
+
+
 def speaker_class(speaker: str) -> str:
+    palette = speaker_diarize_index(speaker)
+    if palette is not None:
+        return f"speaker-diarize-{palette}"
     return {"me": "speaker-me", "other": "speaker-other"}.get(speaker, "speaker-unknown")
 
 
 def speaker_label(speaker: str) -> str:
+    match = re.fullmatch(r"spk(\d+)", (speaker or "").strip(), re.IGNORECASE)
+    if match:
+        return f"说话人 {int(match.group(1)) + 1}"
     return {"me": "我", "other": "对方"}.get(speaker, "未知说话人")
 
 
@@ -642,6 +660,9 @@ class ReportDocument:
 
 def _normalize_speaker(raw: str) -> str:
     key = (raw or "").strip().lower()
+    match = _SPK_SPEAKER_RE.fullmatch(key)
+    if match:
+        return f"spk{match.group(1)}"
     if key in {"me", "self", "mic", "microphone", "local", "我", "自己", "本机"}:
         return "me"
     if key in {"other", "others", "them", "remote", "system", "sys", "loopback", "对方", "他人", "系统", "远程"}:

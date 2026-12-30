@@ -38,8 +38,10 @@ ai:
     chunk_minutes: 8             # 长录音切块长度（分钟）
     concurrency: 4
     language: zh                 # 留空自动识别
-    timeout_s: 180
+    timeout_s: 180               # 秒；ASR 上限 3600，其它角色上限 900
     max_retries: 3
+    diarize_mixed: false         # 仅 mixed 单轨：整段单请求并启用说话人分离（OpenAI 协议发送 spk=true）
+    diarize_max_minutes: 120     # mixed 整段单请求的最大音频时长（1–480 分钟），超出回退分片
   ocr:
     provider: deepseek
     protocol: openai             # 通用多模态图文接口，不承诺专用 OCR 版面 schema

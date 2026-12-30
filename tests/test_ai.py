@@ -34,7 +34,7 @@ from mrec.ai.media import (
     slice_to_flac,
     to_flac,
 )
-from mrec.ai.pipeline import Pipeline
+from mrec.ai.pipeline import Pipeline, normalize_asr_segments
 from mrec.ai.probe import test_role_connection as probe_role_connection
 from mrec.ai.summary import (
     classify_frame,
@@ -238,6 +238,49 @@ def test_transcribe_minimax_and_openai_multipart() -> None:
         assert b'name="language"' in body2 and b"zh" in body2
         assert b'name="prompt"' in body2
         assert b"timestamp_level" not in body2
+        assert b'name="spk"' not in body2
+
+
+def test_transcribe_spk_only_sent_for_openai_protocol() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"text": "ok", "segments": []})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        openai_client = OpenAICompatibleClient(
+            {
+                "base_url": "http://asr.local:8000/v1",
+                "api_key": "local",
+                "model": "paraformer",
+                "protocol": "openai",
+            },
+            role_name="asr",
+            http_client=http_client,
+        )
+        openai_client.transcribe(b"fLaC-audio", filename="mixed.flac", language="zh", spk=True)
+        body_spk = requests[0].content
+        assert b'name="spk"' in body_spk and b"true" in body_spk
+        assert b'name="model"' in body_spk and b"paraformer" in body_spk
+        assert b'name="response_format"' in body_spk and b"verbose_json" in body_spk
+        assert str(requests[0].url) == "http://asr.local:8000/v1/audio/transcriptions"
+
+        openai_client.transcribe(b"fLaC-audio", filename="mixed.flac", language="zh", spk=False)
+        assert b'name="spk"' not in requests[1].content
+
+        minimax = OpenAICompatibleClient(
+            {
+                "base_url": "https://api.minimax.cn/v1",
+                "api_key": "k",
+                "model": "asr-1.0",
+                "protocol": "minimax_asr",
+            },
+            role_name="asr",
+            http_client=http_client,
+        )
+        minimax.transcribe(b"fLaC-audio", filename="mixed.flac", language="zh", spk=True)
+        assert b'name="spk"' not in requests[2].content
 
 
 def test_role_connection_probe_never_raises() -> None:
@@ -498,6 +541,8 @@ class FakeProvider:
         self.vlm_calls = 0
         self.llm_calls = 0
         self.asr_calls: list[tuple[str, str]] = []
+        self.asr_spk_calls: list[tuple[str, bool]] = []
+        self.mixed_response: dict[str, Any] | None = None
         self.roles: list[str] = []
         self.report_calls = 0
         self.ocr_messages: list[Any] = []
@@ -556,11 +601,15 @@ def _install_fake_provider(monkeypatch: pytest.MonkeyPatch, provider: FakeProvid
             filename: str | None = None,
             language: str | None = None,
             prompt: str | None = None,
+            spk: bool = False,
         ) -> dict[str, Any]:
             name = str(filename or "")
             provider.asr_calls.append((self.role_name, name))
+            provider.asr_spk_calls.append((name, spk))
             if name.startswith("sys"):
                 return {"segments": [{"start": 1.0, "end": 2.5, "text": "大家好"}]}
+            if name.startswith("mixed") and provider.mixed_response is not None:
+                return provider.mixed_response
             return {"text": "我补充一点"}
 
     monkeypatch.setattr(pipeline_mod, "OpenAICompatibleClient", FakeClient)
@@ -1041,3 +1090,124 @@ def test_pipeline_imported_mixed_track_marks_unknown_speaker(
     assert provider.asr_calls == [("asr", "mixed_0.flac")]
     assert not (directory / "audio/mixed.wav").exists()
     assert (directory / "audio/mixed.flac").is_file()
+
+
+def test_normalize_asr_segments_speaker_mapping() -> None:
+    raw = {
+        "segments": [
+            {"start": 0.0, "end": 1.0, "speaker": "SPK0", "text": "甲"},
+            {"start": 1.0, "end": 2.0, "speaker": "spk1", "text": "乙"},
+            {"start": 2.0, "end": 3.0, "speaker": "SPK-unknown", "text": "丙"},
+            {"start": 3.0, "end": 4.0, "text": "丁"},
+        ]
+    }
+    mixed = normalize_asr_segments(
+        raw, track="mixed", speaker="unknown", offset_ms=0, chunk_start_s=0.0, chunk_end_s=4.0
+    )
+    assert [seg["speaker"] for seg in mixed] == ["spk0", "spk1", "unknown", "unknown"]
+    assert [(seg["start_ms"], seg["end_ms"]) for seg in mixed] == [
+        (0, 1000),
+        (1000, 2000),
+        (2000, 3000),
+        (3000, 4000),
+    ]
+
+    # sys / mic 永远使用音轨映射，忽略服务端返回的 speaker。
+    sys_segments = normalize_asr_segments(
+        raw, track="sys", speaker="other", offset_ms=100, chunk_start_s=0.0, chunk_end_s=4.0
+    )
+    mic_segments = normalize_asr_segments(
+        raw, track="mic", speaker="me", offset_ms=200, chunk_start_s=0.0, chunk_end_s=4.0
+    )
+    assert {seg["speaker"] for seg in sys_segments} == {"other"}
+    assert {seg["speaker"] for seg in mic_segments} == {"me"}
+
+
+def _use_mixed_track(store: SessionStore, sid: str) -> None:
+    directory = store.session_dir(sid)
+    meta = store.read_meta(sid)
+    meta["audio"] = {
+        "mixed": {"file": "audio/mixed.wav", "format": "wav", "rate": 16000, "channels": 1, "offset_ms": 0}
+    }
+    store.write_meta(sid, meta)
+    (directory / "audio/mixed.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+
+
+def test_pipeline_mixed_diarize_single_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, sid, provider, config, _ = _make_env(tmp_path, monkeypatch, frames=False)
+    directory = store.session_dir(sid)
+    _use_mixed_track(store, sid)
+    config["ai"]["asr"]["diarize_mixed"] = True
+    config["ai"]["asr"]["diarize_max_minutes"] = 120
+    provider.mixed_response = {
+        "segments": [
+            {"start": 0.0, "end": 1.5, "speaker": "SPK0", "text": "大家好"},
+            {"start": 1.5, "end": 3.0, "speaker": "SPK1", "text": "你好"},
+        ]
+    }
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    assert provider.asr_calls == [("asr", "mixed.flac")]
+    assert provider.asr_spk_calls == [("mixed.flac", True)]
+    assert not (directory / "cache/asr_slices").exists()
+    transcript = store.read_json(directory / "transcript.json")
+    assert transcript["segments"] == [
+        {"start_ms": 0, "end_ms": 1500, "speaker": "spk0", "text": "大家好"},
+        {"start_ms": 1500, "end_ms": 3000, "speaker": "spk1", "text": "你好"},
+    ]
+    assert transcript["tracks"][0]["chunks"] == [
+        {"index": 0, "start_s": 0.0, "end_s": 30.0, "start_ms": 0, "end_ms": 30000}
+    ]
+
+    # 续跑命中带 spk=True 的缓存键，不再发起 ASR 请求。
+    result2 = _run_pipeline(store, config, provider)(sid)
+    assert result2["status"] == "done"
+    assert provider.asr_calls == [("asr", "mixed.flac")]
+    assert store.read_json(directory / "transcript.json")["segments"] == transcript["segments"]
+
+
+def test_pipeline_mixed_diarize_falls_back_when_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, sid, provider, config, _ = _make_env(tmp_path, monkeypatch, frames=False)
+    directory = store.session_dir(sid)
+    _use_mixed_track(store, sid)
+    config["ai"]["asr"]["diarize_mixed"] = True
+    config["ai"]["asr"]["diarize_max_minutes"] = 1
+    config["ai"]["asr"]["chunk_minutes"] = 1
+    monkeypatch.setattr(pipeline_mod, "probe_duration_s", lambda path, **kwargs: 120.0)
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    assert any("diarize_max_minutes" in warning for warning in result["warnings"])
+    assert len(provider.asr_calls) == 2
+    assert all(name.startswith("mixed_") for _role, name in provider.asr_calls)
+    assert all(spk is False for _name, spk in provider.asr_spk_calls)
+    transcript = store.read_json(directory / "transcript.json")
+    assert [seg["speaker"] for seg in transcript["segments"]] == ["unknown", "unknown"]
+    assert len(transcript["tracks"][0]["chunks"]) == 2
+    assert (directory / "cache/asr_slices/mixed_0.flac").is_file()
+    assert (directory / "cache/asr_slices/mixed_1.flac").is_file()
+
+
+def test_pipeline_dual_track_ignores_diarize_mixed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, sid, provider, config, _ = _make_env(tmp_path, monkeypatch, frames=False)
+    directory = store.session_dir(sid)
+    config["ai"]["asr"]["diarize_mixed"] = True
+    config["ai"]["asr"]["diarize_max_minutes"] = 120
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    assert provider.asr_calls == [("asr", "sys_0.flac"), ("asr", "mic_0.flac")]
+    assert all(spk is False for _name, spk in provider.asr_spk_calls)
+    transcript = store.read_json(directory / "transcript.json")
+    assert {seg["speaker"] for seg in transcript["segments"]} == {"me", "other"}
+    assert (directory / "cache/asr_slices/sys_0.flac").is_file()
+    assert (directory / "cache/asr_slices/mic_0.flac").is_file()
+    assert "说话人 1" in format_transcript(
+        [{"start_ms": 0, "end_ms": 1000, "speaker": "spk0", "text": "甲"}]
+    )

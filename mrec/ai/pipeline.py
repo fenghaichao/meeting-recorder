@@ -39,6 +39,7 @@ _TRACK_SPEAKERS: dict[str, str] = {"sys": "other", "mic": "me"}
 _STAGE_ORDER = ("prepare", "audio", "asr", "ocr", "vision", "summary", "report", "cleanup")
 _REQUIRED_ROLE_FIELDS = ("base_url", "api_key", "model")
 _SAFE_FRAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SPK_SPEAKER_RE = re.compile(r"spk(\d+)", re.IGNORECASE)
 
 
 def _resolve_tracks(meta_audio: Any) -> list[tuple[str, str]]:
@@ -193,11 +194,18 @@ def normalize_asr_segments(
             end_ms = int(round(offset_ms + (chunk_start_s + local_end) * 1000.0))
             if end_ms < start_ms:
                 end_ms = start_ms
+            segment_speaker = speaker
+            if track == "mixed":
+                raw_speaker = item.get("speaker")
+                if isinstance(raw_speaker, str):
+                    match = _SPK_SPEAKER_RE.fullmatch(raw_speaker.strip())
+                    if match:
+                        segment_speaker = f"spk{match.group(1)}"
             result.append(
                 {
                     "start_ms": start_ms,
                     "end_ms": end_ms,
-                    "speaker": speaker,
+                    "speaker": segment_speaker,
                     "text": text.strip(),
                 }
             )
@@ -461,6 +469,11 @@ class Pipeline:
             self._enter_stage(session_id, state, "audio", 5, "转换音频、探测时长并规划切片")
             chunk_minutes = asr_cfg.get("chunk_minutes", 8) if has_audio else 8
             language = asr_cfg.get("language") or None if has_audio else None
+            diarize_mixed = bool(asr_cfg.get("diarize_mixed")) if has_audio else False
+            try:
+                diarize_max_minutes = int(asr_cfg.get("diarize_max_minutes", 120))
+            except (TypeError, ValueError):
+                diarize_max_minutes = 120
             track_work: list[dict[str, Any]] = []
             for plan in audio_plans:
                 if plan is None:
@@ -483,22 +496,36 @@ class Pipeline:
                     raise RuntimeError(f"无法获取音频时长：{flac}") from None
                 if not math.isfinite(duration_s) or duration_s < 0:
                     raise RuntimeError(f"音频时长无效：{flac}（{duration_s!r}）")
-                silences: Sequence[Sequence[float]] = []
-                if duration_s > 0:
-                    detected = _call_with_supported_kwargs(
-                        detect_silences,
-                        flac,
-                        ffmpeg=self.ffmpeg,
+                single_request = False
+                if track == "mixed" and diarize_mixed and duration_s > 0:
+                    if duration_s <= diarize_max_minutes * 60:
+                        single_request = True
+                    else:
+                        self._warn(
+                            session_id,
+                            state,
+                            f"mixed 音轨时长 {duration_s:.0f}s 超过 diarize_max_minutes="
+                            f"{diarize_max_minutes} 分钟，回退分片转写且不启用说话人分离",
+                        )
+                if single_request:
+                    chunks = [(0.0, float(duration_s))]
+                else:
+                    silences: Sequence[Sequence[float]] = []
+                    if duration_s > 0:
+                        detected = _call_with_supported_kwargs(
+                            detect_silences,
+                            flac,
+                            ffmpeg=self.ffmpeg,
+                        )
+                        silences = detected if detected is not None else []
+                    chunks = _call_with_supported_kwargs(
+                        plan_chunks,
+                        duration_s,
+                        silences,
+                        target_minutes=chunk_minutes,
+                        min_seconds=20,
                     )
-                    silences = detected if detected is not None else []
-                chunks = _call_with_supported_kwargs(
-                    plan_chunks,
-                    duration_s,
-                    silences,
-                    target_minutes=chunk_minutes,
-                    min_seconds=20,
-                )
-                chunks = [(float(start), float(end)) for start, end in chunks]
+                    chunks = [(float(start), float(end)) for start, end in chunks]
                 track_meta = meta_audio.get(track) if isinstance(meta_audio.get(track), Mapping) else {}
                 try:
                     offset_ms = int(track_meta.get("offset_ms") or 0)
@@ -516,6 +543,7 @@ class Pipeline:
                         "duration_s": duration_s,
                         "duration_ms": duration_ms,
                         "chunks": chunks,
+                        "single_request": single_request,
                         "chunk_records": [],
                         "segments": [],
                     }
@@ -535,19 +563,26 @@ class Pipeline:
                 speaker = item["speaker"]
                 offset_ms = item["offset_ms"]
                 chunks = item["chunks"]
+                single_request = bool(item.get("single_request"))
                 for index, (start_s, end_s) in enumerate(chunks):
-                    slice_path = slice_dir / f"{track}_{index}.flac"
-                    _call_with_supported_kwargs(
-                        slice_to_flac,
-                        item["flac"],
-                        start_s,
-                        end_s,
-                        slice_path,
-                        ffmpeg=self.ffmpeg,
-                    )
-                    if not slice_path.is_file() or slice_path.stat().st_size <= 0:
-                        raise RuntimeError(f"音频切片生成失败：{slice_path}")
-                    slice_bytes = slice_path.read_bytes()
+                    if single_request:
+                        audio_path = item["flac"]
+                        audio_bytes = audio_path.read_bytes()
+                        filename = audio_path.name
+                    else:
+                        audio_path = slice_dir / f"{track}_{index}.flac"
+                        _call_with_supported_kwargs(
+                            slice_to_flac,
+                            item["flac"],
+                            start_s,
+                            end_s,
+                            audio_path,
+                            ffmpeg=self.ffmpeg,
+                        )
+                        if not audio_path.is_file() or audio_path.stat().st_size <= 0:
+                            raise RuntimeError(f"音频切片生成失败：{audio_path}")
+                        audio_bytes = audio_path.read_bytes()
+                        filename = audio_path.name
                     extra = {
                         "track": track,
                         "start_s": float(start_s),
@@ -555,15 +590,21 @@ class Pipeline:
                         "language": language,
                         "prompt": None,
                     }
-                    cache_key = cache.key("asr", asr_cfg, slice_bytes, extra=extra)
+                    transcribe_kwargs: dict[str, Any] = {
+                        "filename": filename,
+                        "language": language,
+                        "prompt": None,
+                    }
+                    if single_request:
+                        extra["spk"] = True
+                        transcribe_kwargs["spk"] = True
+                    cache_key = cache.key("asr", asr_cfg, audio_bytes, extra=extra)
                     raw = cache.get(cache_key)
                     if not isinstance(raw, dict):
                         raw = _call_with_supported_kwargs(
                             asr_client.transcribe,
-                            slice_path,
-                            filename=slice_path.name,
-                            language=language,
-                            prompt=None,
+                            audio_path,
+                            **transcribe_kwargs,
                         )
                         if not isinstance(raw, dict):
                             raise AIError(
@@ -596,7 +637,7 @@ class Pipeline:
                         state,
                         "asr",
                         progress,
-                        f"转写 {track} 第 {index + 1}/{max(1, len(chunks))} 片",
+                        f"转写 {track} 整段" if single_request else f"转写 {track} 第 {index + 1}/{max(1, len(chunks))} 片",
                     )
             merged_segments: list[dict[str, Any]] = []
             transcript_tracks: list[dict[str, Any]] = []

@@ -3460,6 +3460,17 @@
         control: configInput({ id: `${prefix}-language`, field: 'language', value: safeCfg.language, placeholder: '例如 zh、en，可留空' }),
         hint: '语言代码由服务商定义，留空表示使用其默认行为。',
       });
+      grid.appendChild(configCheckbox({
+        id: `${prefix}-diarize_mixed`, field: 'diarize_mixed', checked: safeCfg.diarize_mixed,
+        label: '混合单轨整段说话人分离（diarize_mixed）',
+        hint: '仅对导入视频等 mixed 单轨生效：整段单请求并发送 spk=true（OpenAI 协议）；双轨录制不受影响。',
+        spanClass: 'span-2',
+      }));
+      addField({
+        id: `${prefix}-diarize_max_minutes`, label: '整段分离最大时长（分钟）',
+        control: configInput({ id: `${prefix}-diarize_max_minutes`, field: 'diarize_max_minutes', value: safeCfg.diarize_max_minutes, type: 'number', min: 1, max: 480, step: 1 }),
+        hint: '1–480 分钟；超出后回退分片转写且不启用说话人分离。',
+      });
     } else if (role === 'vision') {
       addField({
         id: `${prefix}-only_for`, label: '视觉理解范围 only_for',
@@ -3474,10 +3485,11 @@
       });
     }
     grid.appendChild(buildKeyField(role, safeCfg));
+    const timeoutMax = role === 'asr' ? 3600 : 900;
     addField({
       id: `${prefix}-timeout_s`, label: '超时时间（秒）',
-      control: configInput({ id: `${prefix}-timeout_s`, field: 'timeout_s', value: safeCfg.timeout_s, type: 'number', min: 5, max: 900, step: 1 }),
-      hint: '5–900 秒。',
+      control: configInput({ id: `${prefix}-timeout_s`, field: 'timeout_s', value: safeCfg.timeout_s, type: 'number', min: 5, max: timeoutMax, step: 1 }),
+      hint: role === 'asr' ? '5–3600 秒。' : '5–900 秒。',
     });
     addField({
       id: `${prefix}-max_retries`, label: '最大重试次数',
@@ -3522,6 +3534,9 @@
       payload.chunk_minutes = readConfigNumber(card, 'chunk_minutes', '分片时长', { min: 1, max: 60, integer: true });
       payload.concurrency = readConfigNumber(card, 'concurrency', '转写并发数', { min: 1, max: 16, integer: true });
       payload.language = value('language');
+      const diarizeBox = $('[data-field="diarize_mixed"]', card);
+      payload.diarize_mixed = Boolean(diarizeBox && diarizeBox.checked);
+      payload.diarize_max_minutes = readConfigNumber(card, 'diarize_max_minutes', '整段分离最大时长', { min: 1, max: 480, integer: true });
     } else if (role === 'vision') {
       const scope = value('only_for');
       payload.only_for = ['chart', 'all', 'none'].includes(scope) ? scope : 'chart';
@@ -3532,7 +3547,7 @@
     const clearInput = $('[data-field="clear_api_key"]', card);
     if (clearInput && clearInput.checked) payload.clear_api_key = true;
     else if (keyInput && keyInput.value.trim()) payload.api_key = keyInput.value.trim();
-    payload.timeout_s = readConfigNumber(card, 'timeout_s', '超时时间', { min: 5, max: 900, integer: true });
+    payload.timeout_s = readConfigNumber(card, 'timeout_s', '超时时间', { min: 5, max: role === 'asr' ? 3600 : 900, integer: true });
     payload.max_retries = readConfigNumber(card, 'max_retries', '最大重试次数', { min: 0, max: 10, integer: true });
     return payload;
   }

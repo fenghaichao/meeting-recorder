@@ -829,6 +829,12 @@ button { font-family: inherit; }
 .speaker-me { color: #234b46; background: rgba(47, 93, 87, .12); }
 .speaker-other { color: #77521d; background: rgba(184, 134, 59, .17); }
 .speaker-unknown { color: #5b5a52; background: rgba(108, 106, 96, .12); }
+.speaker-diarize-0 { color: #234b46; background: rgba(47, 93, 87, .12); }
+.speaker-diarize-1 { color: #77521d; background: rgba(184, 134, 59, .17); }
+.speaker-diarize-2 { color: #34486e; background: rgba(74, 102, 160, .14); }
+.speaker-diarize-3 { color: #6b3559; background: rgba(148, 78, 124, .14); }
+.speaker-diarize-4 { color: #3c5a2c; background: rgba(88, 128, 66, .14); }
+.speaker-diarize-5 { color: #7a382c; background: rgba(168, 78, 58, .14); }
 .seg-body { padding: 16px 18px 18px; }
 .seg-text {
   margin: 0 0 14px; font-size: 15.5px; line-height: 1.86; color: var(--ink);

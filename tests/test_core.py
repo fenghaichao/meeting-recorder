@@ -163,3 +163,40 @@ def test_list_sessions_newest_first(tmp_path):
     c = store.create_session(1_700_000_001_000)
     assert len({a["id"], b["id"], c["id"]}) == 3
     assert store.list_sessions()[0]["t0_epoch_ms"] >= store.list_sessions()[-1]["t0_epoch_ms"]
+
+
+def test_config_asr_diarize_defaults_and_validation(tmp_path):
+    manager = ConfigManager(tmp_path / "config.yaml")
+    asr = manager.resolved["ai"]["asr"]
+    assert asr["diarize_mixed"] is False
+    assert asr["diarize_max_minutes"] == 120
+
+    manager.update({"ai": {"asr": {"diarize_mixed": True, "diarize_max_minutes": 480}}})
+    assert manager.resolved["ai"]["asr"]["diarize_mixed"] is True
+    assert manager.resolved["ai"]["asr"]["diarize_max_minutes"] == 480
+    # 只更新其它 ASR 字段时，新键必须保留而不被覆盖丢失。
+    manager.update({"ai": {"asr": {"chunk_minutes": 4}}})
+    assert manager.resolved["ai"]["asr"]["diarize_mixed"] is True
+    assert manager.resolved["ai"]["asr"]["diarize_max_minutes"] == 480
+    assert manager.resolved["ai"]["asr"]["chunk_minutes"] == 4
+
+    for bad in (0, 481, "120", True):
+        with pytest.raises(ConfigError):
+            manager.update({"ai": {"asr": {"diarize_max_minutes": bad}}})
+    for bad in ("yes", 1, None):
+        with pytest.raises(ConfigError):
+            manager.update({"ai": {"asr": {"diarize_mixed": bad}}})
+
+
+def test_config_timeout_asr_3600_others_stay_900(tmp_path):
+    manager = ConfigManager(tmp_path / "config.yaml")
+    manager.update({"ai": {"asr": {"timeout_s": 3600}}})
+    assert manager.resolved["ai"]["asr"]["timeout_s"] == 3600
+    with pytest.raises(ConfigError):
+        manager.update({"ai": {"asr": {"timeout_s": 3601}}})
+    with pytest.raises(ConfigError):
+        manager.update({"ai": {"llm": {"timeout_s": 901}}})
+    with pytest.raises(ConfigError):
+        manager.update({"ai": {"ocr": {"timeout_s": 901}}})
+    manager.update({"ai": {"llm": {"timeout_s": 900}}})
+    assert manager.resolved["ai"]["llm"]["timeout_s"] == 900

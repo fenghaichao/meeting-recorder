@@ -18,6 +18,7 @@ from .model import (
     frame_type_label,
     precision_label,
     source_label,
+    speaker_diarize_index,
     speaker_label,
     status_info,
 )
@@ -135,6 +136,23 @@ def render_pdf(document: ReportDocument, config: dict[str, Any] | None = None) -
     RULE = HexColor("#D9D0C0")
     PAPER_ALT = HexColor("#F7F2E8")
     SPEAKER_COLORS = {"me": TEAL, "other": GOLD, "unknown": MUTED}
+    DIARIZE_COLORS = [
+        TEAL,
+        GOLD,
+        HexColor("#34486E"),
+        HexColor("#6B3559"),
+        HexColor("#3C5A2C"),
+        HexColor("#7A382C"),
+    ]
+
+    def _speaker_color_for(speaker: str) -> Any:
+        color = SPEAKER_COLORS.get(speaker)
+        if color is not None:
+            return color
+        palette = speaker_diarize_index(speaker)
+        if palette is not None:
+            return DIARIZE_COLORS[palette]
+        return MUTED
 
     page_width, page_height = A4
     left_margin = 2.0 * cm
@@ -521,7 +539,7 @@ def render_pdf(document: ReportDocument, config: dict[str, Any] | None = None) -
         for entry in document.entries:
             if entry.kind == "segment" and entry.segment is not None:
                 segment = entry.segment
-                speaker_color = SPEAKER_COLORS.get(segment.speaker, MUTED)
+                speaker_color = _speaker_color_for(segment.speaker)
                 head = (
                     f'<font color="#6C6A60"><b>[{format_duration(segment.start_ms)} – '
                     f"{format_duration(segment.end_ms)}]</b></font>　"

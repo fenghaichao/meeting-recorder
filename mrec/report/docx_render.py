@@ -16,6 +16,7 @@ from .model import (
     frame_type_label,
     precision_label,
     source_label,
+    speaker_diarize_index,
     speaker_label,
     status_info,
 )
@@ -41,6 +42,23 @@ def render_docx(document: ReportDocument, config: dict[str, Any] | None = None) 
     TEAL = RGBColor(0x2F, 0x5D, 0x57)
     GOLD = RGBColor(0x8A, 0x5A, 0x1C)
     SPEAKER_COLORS = {"me": TEAL, "other": GOLD, "unknown": MUTED}
+    DIARIZE_COLORS = [
+        TEAL,
+        GOLD,
+        RGBColor(0x34, 0x48, 0x6E),
+        RGBColor(0x6B, 0x35, 0x59),
+        RGBColor(0x3C, 0x5A, 0x2C),
+        RGBColor(0x7A, 0x38, 0x2C),
+    ]
+
+    def _speaker_color_for(speaker: str) -> Any:
+        color = SPEAKER_COLORS.get(speaker)
+        if color is not None:
+            return color
+        palette = speaker_diarize_index(speaker)
+        if palette is not None:
+            return DIARIZE_COLORS[palette]
+        return MUTED
 
     doc = Document()
     section = doc.sections[0]
@@ -467,7 +485,7 @@ def render_docx(document: ReportDocument, config: dict[str, Any] | None = None) 
                     p.add_run(speaker_label(segment.speaker)),
                     size=9.5,
                     bold=True,
-                    color=SPEAKER_COLORS.get(segment.speaker, MUTED),
+                    color=_speaker_color_for(segment.speaker),
                 )
                 if segment.text:
                     para(segment.text, size=10.5, color=INK, space_after=3)

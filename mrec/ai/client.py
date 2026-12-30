@@ -365,8 +365,13 @@ class OpenAICompatibleClient:
         filename: str | None = None,
         language: str | None = None,
         prompt: str | None = None,
+        spk: bool = False,
     ) -> dict[str, Any]:
-        """上传音频并返回服务商原始 JSON（OpenAI 或 MiniMax）。"""
+        """上传音频并返回服务商原始 JSON（OpenAI 或 MiniMax）。
+
+        ``spk=True`` 仅在 OpenAI 兼容协议下附加 ``spk=true`` 表单字段以启用
+        服务端说话人分离；其它协议忽略该参数，不发送任何额外字段。
+        """
 
         self.ensure_protocol("transcribe")
         if isinstance(file_path_or_bytes, (bytes, bytearray, memoryview)):
@@ -409,6 +414,8 @@ class OpenAICompatibleClient:
                 form["language"] = str(language)
             if prompt:
                 form["prompt"] = str(prompt)
+            if spk:
+                form["spk"] = "true"
 
         files = {"file": (resolved_filename, content, _audio_mime(resolved_filename))}
         response = self._request(

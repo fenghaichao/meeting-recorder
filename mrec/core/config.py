@@ -56,6 +56,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "language": "zh",
             "timeout_s": 180,
             "max_retries": 3,
+            "diarize_mixed": False,
+            "diarize_max_minutes": 120,
         },
         "ocr": {
             "provider": "deepseek",
@@ -182,13 +184,17 @@ def validate_config(config: dict[str, Any]) -> None:
         base_url = role["base_url"].strip()
         if base_url and not re.match(r"^https?://", base_url):
             raise ConfigError(f"ai.{role_name}.base_url 必须是 http(s) URL 或留空")
-        _require_int(role.get("timeout_s"), f"ai.{role_name}.timeout_s", 5, 900)
+        timeout_high = 3600 if role_name == "asr" else 900
+        _require_int(role.get("timeout_s"), f"ai.{role_name}.timeout_s", 5, timeout_high)
         _require_int(role.get("max_retries"), f"ai.{role_name}.max_retries", 0, 10)
         if role_name == "asr":
             _require_int(role.get("chunk_minutes"), "ai.asr.chunk_minutes", 1, 60)
             _require_int(role.get("concurrency"), "ai.asr.concurrency", 1, 16)
             if not isinstance(role.get("language"), str):
                 raise ConfigError("ai.asr.language 必须是字符串")
+            if not isinstance(role.get("diarize_mixed"), bool):
+                raise ConfigError("ai.asr.diarize_mixed 必须是布尔值")
+            _require_int(role.get("diarize_max_minutes"), "ai.asr.diarize_max_minutes", 1, 480)
         if role_name == "vision" and role.get("only_for") not in {"chart", "all", "none"}:
             raise ConfigError("ai.vision.only_for 只能是 chart、all 或 none")
         if role_name == "llm":

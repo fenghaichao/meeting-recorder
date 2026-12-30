@@ -515,3 +515,55 @@ def test_unknown_session_raises(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "data")
     with pytest.raises(SessionNotFound):
         ReportBuilder(store).build("missing-session")
+
+
+def test_speaker_diarize_labels_and_classes() -> None:
+    from mrec.report.model import speaker_class, speaker_label
+
+    assert speaker_label("spk0") == "说话人 1"
+    assert speaker_label("spk1") == "说话人 2"
+    assert speaker_label("SPK11") == "说话人 12"
+    assert speaker_label("me") == "我"
+    assert speaker_label("other") == "对方"
+    assert speaker_label("unknown") == "未知说话人"
+    assert speaker_class("spk0") == "speaker-diarize-0"
+    assert speaker_class("spk1") == "speaker-diarize-1"
+    assert speaker_class("spk6") == speaker_class("spk0")
+    assert speaker_class("me") == "speaker-me"
+    assert speaker_class("other") == "speaker-other"
+
+
+def test_diarized_segments_render_in_all_formats(tmp_path: Path) -> None:
+    store, session_id, directory = _new_session(tmp_path)
+    _finish_meta(store, session_id)
+    store.write_json(
+        directory / "transcript.json",
+        {
+            "precision": "segment",
+            "segments": [
+                {"start_ms": 0, "end_ms": 3000, "speaker": "spk0", "text": "第一位说话人"},
+                {"start_ms": 3000, "end_ms": 6000, "speaker": "SPK1", "text": "第二位说话人"},
+            ],
+        },
+    )
+
+    outputs = ReportBuilder(store).build(session_id)
+    report_html = _read(Path(outputs["html"]))
+    report_md = _read(Path(outputs["md"]))
+
+    assert "说话人 1" in report_html and "说话人 2" in report_html
+    assert "speaker-diarize-0" in report_html and "speaker-diarize-1" in report_html
+    assert "说话人 1" in report_md and "说话人 2" in report_md
+
+    from mrec.report.model import load_report_document
+
+    document = load_report_document(store, session_id)
+    assert [segment.speaker for segment in document.segments] == ["spk0", "spk1"]
+    if HAS_DOCX:
+        from mrec.report.docx_render import render_docx
+
+        assert render_docx(document).startswith(b"PK")
+    if HAS_REPORTLAB:
+        from mrec.report.pdf_render import render_pdf
+
+        assert render_pdf(document).startswith(b"%PDF-")

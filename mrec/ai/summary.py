@@ -143,6 +143,9 @@ def format_transcript(segments: Sequence[Mapping[str, Any]] | None) -> str:
             continue
         text = re.sub(r"\s*\n\s*", " ", text)
         speaker = str(segment.get("speaker") or "unknown")
+        spk_match = re.fullmatch(r"spk(\d+)", speaker.strip(), re.IGNORECASE)
+        if spk_match:
+            speaker = f"说话人 {int(spk_match.group(1)) + 1}"
         timestamp = _format_timestamp_ms(segment.get("start_ms", 0))
         lines.append(f"[{timestamp}] {speaker}: {text}")
     return "\n".join(lines)
