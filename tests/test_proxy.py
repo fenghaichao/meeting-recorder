@@ -1,29 +1,36 @@
-"""系统代理环境变量处理测试。
+"""应用级代理配置测试。
 
-覆盖 httpx 无法解析的 ``NO_PROXY`` 写法（带方括号的 IPv6、带掩码的 IPv6、
-通配端口），以及客户端构造阶段不再崩溃的回归用例。
+默认直连必须忽略系统/环境代理与畸形 ``NO_PROXY``；显式配置 ``proxy`` 时，
+AI 客户端与连接测试只通过该代理构造。
 """
 
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import httpx
 import pytest
 
+import mrec.ai.probe as probe_mod
 from mrec.ai.client import OpenAICompatibleClient
-from mrec.core.proxy import (
-    build_client,
-    describe_proxy_environment,
-    normalize_no_proxy,
-)
+from mrec.core.proxy import build_client
 
 _BROKEN_NO_PROXY = "localhost,127.0.0.1,::1,[::1]"
 
 
-def _clear_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
-        monkeypatch.delenv(key, raising=False)
+def _set_all_proxy_env(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    for key in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
+    monkeypatch.setenv("no_proxy", _BROKEN_NO_PROXY)
 
 
 def _mount_patterns(client: httpx.Client) -> list[str]:
@@ -33,107 +40,134 @@ def _mount_patterns(client: httpx.Client) -> list[str]:
     return sorted(pattern.pattern for pattern in mounts)
 
 
-# ---------------------------------------------------------------------------
-# 规范化
-# ---------------------------------------------------------------------------
+def _proxy_endpoints(client: httpx.Client) -> list[tuple[str, str, int | None]]:
+    endpoints: list[tuple[str, str, int | None]] = []
+    for transport in getattr(client, "_mounts", {}).values():
+        pool = getattr(transport, "_pool", None)
+        proxy_url = getattr(pool, "_proxy_url", None)
+        if proxy_url is None:
+            continue
+        scheme = proxy_url.scheme
+        host = proxy_url.host
+        endpoints.append(
+            (
+                scheme.decode() if isinstance(scheme, bytes) else str(scheme),
+                host.decode() if isinstance(host, bytes) else str(host),
+                proxy_url.port,
+            )
+        )
+    return endpoints
 
 
-def test_normalize_strips_ipv6_brackets() -> None:
-    scan = normalize_no_proxy(_BROKEN_NO_PROXY)
-    assert scan.entries == ("localhost", "127.0.0.1", "::1")
-    assert scan.dropped == ()
-    assert scan.value == "localhost,127.0.0.1,::1"
+def _role() -> dict[str, Any]:
+    return {
+        "base_url": "https://api.example.com",
+        "api_key": "secret",
+        "model": "demo",
+        "timeout_s": 5,
+    }
 
 
-def test_normalize_strips_ipv6_mask() -> None:
-    assert normalize_no_proxy("::1/128").entries == ("::1",)
-    assert normalize_no_proxy("[::1]/128").entries == ("::1",)
-    assert normalize_no_proxy("[::1]:8080").entries == ("::1",)
-    assert normalize_no_proxy("[fe80::1]").entries == ("fe80::1",)
-
-
-def test_normalize_handles_wildcards() -> None:
-    assert normalize_no_proxy("*:*").entries == ("*",)
-    assert normalize_no_proxy("example.com:*").entries == ("example.com",)
-    # httpx 只要看到 "*" 就忽略全部代理，其余条目没有意义
-    assert normalize_no_proxy("localhost,*").entries == ("*",)
-
-
-def test_normalize_keeps_usable_entries() -> None:
-    raw = "localhost,127.0.0.1,::1,192.168.0.0/16,*.example.com,example.com,fe80::1"
-    assert normalize_no_proxy(raw).entries == tuple(raw.split(","))
-    assert normalize_no_proxy("http://skip.example.com").entries == ("http://skip.example.com",)
-
-
-def test_normalize_drops_malformed_entries() -> None:
-    scan = normalize_no_proxy("[::1,localhost")
-    assert scan.entries == ("localhost",)
-    assert scan.dropped == ("[::1",)
-
-
-# ---------------------------------------------------------------------------
-# 客户端构造
-# ---------------------------------------------------------------------------
-
-
-def test_build_client_survives_broken_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
+def test_build_client_default_is_direct_even_with_env_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_all_proxy_env(monkeypatch, "http://127.0.0.1:9")
     client = build_client(timeout=httpx.Timeout(5))
     try:
-        patterns = _mount_patterns(client)
-        # 规范化后的 IPv6 必须仍然作为直连白名单存在
-        assert "all://[::1]" in patterns
-        assert "all://localhost" in patterns
+        assert _mount_patterns(client) == []
+        assert _proxy_endpoints(client) == []
+        assert client._trust_env is False
+    finally:
+        client.close()
+    # 不改写用户环境变量。
+    assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:9"
+    assert os.environ["NO_PROXY"] == _BROKEN_NO_PROXY
+
+
+def test_build_client_explicit_proxy_ignores_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_all_proxy_env(monkeypatch, "http://127.0.0.1:9")
+    client = build_client(proxy="http://127.0.0.1:19999", timeout=httpx.Timeout(5))
+    try:
+        assert _mount_patterns(client) == ["all://"]
+        assert _proxy_endpoints(client) == [("http", "127.0.0.1", 19999)]
+        assert client._trust_env is False
     finally:
         client.close()
 
 
-def test_build_client_restores_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
-    build_client(timeout=httpx.Timeout(5)).close()
-    assert os.environ.get("NO_PROXY") == _BROKEN_NO_PROXY
-
-
-def test_build_client_falls_back_on_broken_proxy_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_proxy_env(monkeypatch)
+def test_build_client_survives_malformed_env_proxy_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("HTTP_PROXY", "http://[::1")
-    monkeypatch.setenv("NO_PROXY", "localhost")
+    monkeypatch.setenv("HTTPS_PROXY", "not-a-url")
+    monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
     client = build_client(timeout=httpx.Timeout(5))
     try:
-        assert client is not None
+        assert _mount_patterns(client) == []
+        assert client._trust_env is False
     finally:
         client.close()
 
 
-def test_ai_client_construction_is_not_blocked_by_broken_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_proxy_env(monkeypatch)
+def test_ai_client_default_direct_with_broken_env_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://[::1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
     monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
-    client = OpenAICompatibleClient(
-        {
-            "base_url": "https://api.example.com",
-            "api_key": "secret",
-            "model": "demo",
-            "timeout_s": 5,
-        }
-    )
+    client = OpenAICompatibleClient(_role())
     try:
         assert client.base_url == "https://api.example.com"
+        assert client.proxy == ""
+        assert _mount_patterns(client._client) == []
+        assert client._client._trust_env is False
     finally:
         client.close()
 
 
-# ---------------------------------------------------------------------------
-# 诊断
-# ---------------------------------------------------------------------------
+def test_ai_client_explicit_proxy_uses_only_configured_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_all_proxy_env(monkeypatch, "http://127.0.0.1:9")
+    client = OpenAICompatibleClient(_role(), proxy=" http://127.0.0.1:19999 ")
+    try:
+        assert client.proxy == "http://127.0.0.1:19999"
+        assert _mount_patterns(client._client) == ["all://"]
+        assert _proxy_endpoints(client._client) == [("http", "127.0.0.1", 19999)]
+        assert client._client._trust_env is False
+    finally:
+        client.close()
 
 
-def test_describe_proxy_environment_reports_adjustment(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_proxy_env(monkeypatch)
-    monkeypatch.setenv("NO_PROXY", _BROKEN_NO_PROXY)
-    info = describe_proxy_environment()
-    assert info["no_proxy"] == _BROKEN_NO_PROXY
-    assert info["normalized_no_proxy"] == "localhost,127.0.0.1,::1"
-    assert info["adjusted"] is True
-    assert info["dropped"] == []
+def test_probe_passes_configured_proxy_to_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    class RecordingClient:
+        def __init__(self, role: dict[str, Any], **kwargs: Any) -> None:
+            self.protocol = role.get("protocol", "openai")
+            seen.append(str(kwargs.get("proxy", "")))
+
+        def ensure_protocol(self, capability: str) -> None:
+            return None
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+            return {"text": "OK"}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(probe_mod, "OpenAICompatibleClient", RecordingClient)
+    ok = probe_mod.test_role_connection(
+        "llm",
+        {"base_url": "https://api.example.com", "api_key": "k", "model": "m"},
+        proxy="http://127.0.0.1:19999",
+    )
+    direct = probe_mod.test_role_connection(
+        "llm",
+        {"base_url": "https://api.example.com", "api_key": "k", "model": "m"},
+    )
+    assert ok["ok"] is True and direct["ok"] is True
+    assert seen == ["http://127.0.0.1:19999", ""]

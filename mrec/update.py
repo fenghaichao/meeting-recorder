@@ -11,7 +11,7 @@ import json
 import re
 import threading
 from typing import Any, Callable
-from urllib.request import Request, urlopen
+from urllib.request import OpenerDirector, ProxyHandler, Request, build_opener
 
 from . import __version__
 
@@ -19,6 +19,14 @@ DEFAULT_REPO = "fenghaichao/meeting-recorder"
 DEFAULT_TIMEOUT_S = 6.0
 _RELEASES_API = "https://api.github.com/repos/{repo}/releases/latest"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _build_opener(proxy: str) -> OpenerDirector:
+    """构造更新检查使用的 opener：默认直连，显式代理只使用给定地址。"""
+
+    proxy_url = (proxy or "").strip()
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
+    return build_opener(ProxyHandler(proxies))
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -43,6 +51,8 @@ def check_for_update(
     repo: str = DEFAULT_REPO,
     current: str = __version__,
     timeout: float = DEFAULT_TIMEOUT_S,
+    proxy: str = "",
+    opener: OpenerDirector | None = None,
 ) -> dict[str, Any]:
     """查询最新 Release。网络或解析失败以 ok=False + error 返回，绝不抛出。"""
     slug = str(repo or "").strip().strip("/") or DEFAULT_REPO
@@ -52,8 +62,9 @@ def check_for_update(
         _RELEASES_API.format(repo=slug),
         headers={"Accept": "application/vnd.github+json", "User-Agent": f"mrec/{current}"},
     )
+    handle = opener or _build_opener(proxy)
     try:
-        with urlopen(request, timeout=timeout) as response:  # noqa: S310 - 固定 https 地址
+        with handle.open(request, timeout=timeout) as response:
             data = json.load(response)
     except Exception as exc:  # noqa: BLE001 - 更新检查失败不能影响主流程
         return _error(current, f"检查更新失败：{exc}")
@@ -99,11 +110,15 @@ class UpdateChecker:
         current: str = __version__,
         timeout: float = DEFAULT_TIMEOUT_S,
         fetcher: Callable[[], dict[str, Any]] | None = None,
+        proxy: str = "",
+        proxy_provider: Callable[[], str] | None = None,
     ):
         self.repo = repo
         self.current = current
         self.timeout = timeout
         self._fetcher = fetcher
+        self.proxy = (proxy or "").strip()
+        self._proxy_provider = proxy_provider
         self._lock = threading.Lock()
         self._result: dict[str, Any] | None = None
         self._checking = False
@@ -136,8 +151,20 @@ class UpdateChecker:
                 return self._snapshot_locked()
             self._checking = True
         try:
+            effective_proxy = self.proxy
+            if self._proxy_provider is not None:
+                try:
+                    provided = self._proxy_provider()
+                except Exception:  # noqa: BLE001 - 读取配置失败时回退到默认直连
+                    provided = ""
+                effective_proxy = (provided or "").strip() if isinstance(provided, str) else ""
             fetcher = self._fetcher or (
-                lambda: check_for_update(repo=self.repo, current=self.current, timeout=self.timeout)
+                lambda: check_for_update(
+                    repo=self.repo,
+                    current=self.current,
+                    timeout=self.timeout,
+                    proxy=effective_proxy,
+                )
             )
             try:
                 result = fetcher()

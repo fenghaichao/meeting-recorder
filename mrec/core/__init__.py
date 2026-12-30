@@ -11,7 +11,7 @@ from .config import (
     validate_config,
 )
 from .events import EventBus
-from .proxy import NoProxyScan, build_client, describe_proxy_environment, normalize_no_proxy
+from .proxy import build_client
 from .session import SessionError, SessionNotFound, SessionStore
 
 __all__ = [
@@ -19,7 +19,6 @@ __all__ = [
     "ConfigManager",
     "DEFAULT_CONFIG",
     "EventBus",
-    "NoProxyScan",
     "PausableSessionClock",
     "SessionClock",
     "SessionError",
@@ -27,13 +26,11 @@ __all__ = [
     "SessionStore",
     "build_client",
     "deep_merge",
-    "describe_proxy_environment",
     "epoch_ms_now",
     "expand_env",
     "format_duration",
     "iso_from_epoch_ms",
     "iso_now",
     "load_raw_config",
-    "normalize_no_proxy",
     "validate_config",
 ]

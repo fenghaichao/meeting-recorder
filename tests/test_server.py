@@ -260,6 +260,48 @@ def test_config_api_masks_secret_and_validates(app_env):
     assert "sk-secret-value" not in config.path.read_text(encoding="utf-8")
 
 
+def test_config_proxy_api_roundtrip_validation_and_persistence(app_env):
+    client, service, store, config, clocks, bus = app_env
+    initial = client.get("/api/config").json()
+    assert initial["proxy"] == ""
+
+    updated = client.put("/api/config", json={"proxy": "  http://127.0.0.1:19999  "})
+    assert updated.status_code == 200
+    assert updated.json()["proxy"] == "http://127.0.0.1:19999"
+    assert client.get("/api/config").json()["proxy"] == "http://127.0.0.1:19999"
+    assert ConfigManager(config.path).resolved["proxy"] == "http://127.0.0.1:19999"
+
+    https_update = client.put("/api/config", json={"proxy": "https://proxy.example.com:8443"})
+    assert https_update.status_code == 200
+    assert https_update.json()["proxy"] == "https://proxy.example.com:8443"
+    assert ConfigManager(config.path).resolved["proxy"] == "https://proxy.example.com:8443"
+    assert "https://proxy.example.com:8443" in config.path.read_text(encoding="utf-8")
+
+    for bad in (
+        "   ",
+        "ftp://127.0.0.1:21",
+        "http://",
+        "http://:8080",
+        "not a url",
+        123,
+        None,
+    ):
+        response = client.put("/api/config", json={"proxy": bad})
+        assert response.status_code == 400, bad
+        assert "proxy" in response.json()["detail"]
+    assert client.get("/api/config").json()["proxy"] == "https://proxy.example.com:8443"
+
+    cleared = client.put("/api/config", json={"proxy": ""})
+    assert cleared.status_code == 200
+    assert cleared.json()["proxy"] == ""
+    assert ConfigManager(config.path).resolved["proxy"] == ""
+
+
+def test_legacy_proxy_environment_endpoint_removed(app_env):
+    client, *_ = app_env
+    assert client.get("/api/config/proxy").status_code == 404
+
+
 def test_model_catalog_route(app_env):
     client, *_ = app_env
     response = client.get("/api/model-catalog")
@@ -279,9 +321,10 @@ def test_config_connection_test_route(app_env, monkeypatch):
 
     seen = {}
 
-    def fake_test(role, cfg):
+    def fake_test(role, cfg, *, proxy=""):
         seen["role"] = role
         seen["model"] = cfg["model"]
+        seen["proxy"] = proxy
         return {"ok": True, "message": "连接正常", "latency_ms": 12}
 
     monkeypatch.setattr(ai_pkg, "test_role_connection", fake_test, raising=False)
@@ -290,7 +333,49 @@ def test_config_connection_test_route(app_env, monkeypatch):
     assert result.json() == {"ok": True, "message": "连接正常", "latency_ms": 12}
     assert seen["role"] == "llm"
     assert seen["model"] == "MiniMax-M3.1-Flash"
+    assert seen["proxy"] == ""
+    assert client.put("/api/config", json={"proxy": "http://127.0.0.1:19999"}).status_code == 200
+    result = client.post("/api/config/test", json={"role": "llm"})
+    assert result.status_code == 200
+    assert seen["proxy"] == "http://127.0.0.1:19999"
     assert client.post("/api/config/test", json={"role": "bad"}).status_code == 400
+
+
+def test_update_check_route_uses_configured_proxy(app_env, monkeypatch):
+    client, _, _, config, _, _ = app_env
+    import mrec.update as update_mod
+
+    seen: list[dict[str, str]] = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({"tag_name": "v9.9.9"}).encode("utf-8")
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return FakeResponse()
+
+    def fake_build_opener(handler):
+        seen.append(dict(handler.proxies))
+        return FakeOpener()
+
+    monkeypatch.setattr(update_mod, "build_opener", fake_build_opener)
+    direct = client.post("/api/update/check")
+    assert direct.status_code == 200
+    assert direct.json()["ok"] is True
+    assert seen == [{}]
+
+    assert client.put("/api/config", json={"proxy": "http://127.0.0.1:19999"}).status_code == 200
+    proxied = client.post("/api/update/check")
+    assert proxied.status_code == 200
+    assert proxied.json()["ok"] is True
+    assert seen[-1] == {"http": "http://127.0.0.1:19999", "https": "http://127.0.0.1:19999"}
 
 
 def test_request_validation_errors_are_chinese(app_env):

@@ -97,6 +97,7 @@ def create_app(
     update_checker = UpdateChecker(
         repo=str(update_cfg.get("repo") or DEFAULT_REPO),
         current=__version__,
+        proxy_provider=lambda: str(config_manager.resolved.get("proxy") or ""),
     )
 
     @asynccontextmanager
@@ -320,17 +321,12 @@ def create_app(
         except (ImportError, AttributeError):
             return {"ok": False, "message": "AI 模块尚未就绪", "latency_ms": 0}
         role_cfg = config_manager.resolved["ai"][role]
+        proxy = config_manager.resolved.get("proxy", "")
+        proxy = proxy if isinstance(proxy, str) else ""
         try:
-            return test_role_connection(role, role_cfg)
+            return test_role_connection(role, role_cfg, proxy=proxy)
         except Exception as exc:  # 连接测试应返回结果而不是 500
             return {"ok": False, "message": f"连接测试失败：{exc}", "latency_ms": 0}
-
-    @app.get("/api/config/proxy")
-    def api_config_proxy() -> dict[str, Any]:
-        """返回当前进程的代理环境摘要，用于在配置页解释连接问题。"""
-        from mrec.core.proxy import describe_proxy_environment
-
-        return describe_proxy_environment()
 
     # ---------- 更新提示 ----------
     @app.get("/api/update")

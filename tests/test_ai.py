@@ -658,6 +658,7 @@ class FakeProvider:
         self.asr_spk_calls: list[tuple[str, bool]] = []
         self.mixed_response: dict[str, Any] | None = None
         self.roles: list[str] = []
+        self.client_proxies: list[tuple[str, str]] = []
         self.report_calls = 0
         self.ocr_messages: list[Any] = []
         self.ocr_payloads: list[str] | None = None
@@ -671,6 +672,7 @@ def _install_fake_provider(monkeypatch: pytest.MonkeyPatch, provider: FakeProvid
             self.role = dict(role)
             self.role_name = role_name or "ai"
             provider.roles.append(self.role_name)
+            provider.client_proxies.append((self.role_name, str(kwargs.get("proxy", ""))))
 
         def ensure_protocol(self, capability: str) -> None:
             return None
@@ -1024,6 +1026,21 @@ def test_pipeline_success_writes_outputs_and_removes_only_wavs(tmp_path: Path, m
     assert provider.report_calls == 2
     assert store.read_json(directory / "transcript.json")["segments"] == transcript["segments"]
     assert store.pipeline_state(sid)["status"] == "done"
+
+
+def test_pipeline_passes_configured_proxy_to_all_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _make_config()
+    config["proxy"] = "http://127.0.0.1:19999"
+    store, sid, provider, config, _bus_events = _make_env(tmp_path, monkeypatch, config=config)
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    assert provider.client_proxies
+    assert all(proxy == "http://127.0.0.1:19999" for _role, proxy in provider.client_proxies)
+    assert {role for role, _proxy in provider.client_proxies} == {"asr", "ocr", "vision", "llm"}
 
 
 def test_pipeline_keep_wav_true_preserves_wavs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

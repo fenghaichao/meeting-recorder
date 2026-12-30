@@ -111,7 +111,8 @@ class OpenAICompatibleClient:
 
     ``role`` 至少需要 ``base_url``、``api_key``、``model``，可选
     ``provider``、``protocol``、``timeout_s``、``max_retries``。``sleep``
-    可注入测试用替身，避免重试测试真的等待。
+    可注入测试用替身，避免重试测试真的等待。``proxy`` 为应用级显式代理，
+    默认空字符串表示直连（忽略系统/环境代理）。
     """
 
     def __init__(
@@ -121,6 +122,7 @@ class OpenAICompatibleClient:
         role_name: str | None = None,
         sleep: Callable[[float], None] | None = None,
         http_client: httpx.Client | None = None,
+        proxy: str = "",
     ):
         if not isinstance(role, Mapping):
             raise AIError("AI 角色配置必须是映射", retryable=False)
@@ -164,8 +166,10 @@ class OpenAICompatibleClient:
             raise AIError(f"AI 角色「{self.role_name}」的 max_retries 配置无效", retryable=False) from exc
 
         self._sleep: Callable[[float], None] = sleep or time.sleep
+        self.proxy = (proxy or "").strip()
         self._owns_client = http_client is None
         self._client = http_client or build_client(
+            proxy=self.proxy,
             timeout=httpx.Timeout(self.timeout_s),
             follow_redirects=False,
         )

@@ -77,6 +77,47 @@ def test_config_rejects_bad_values(tmp_path):
         validate_config(bad)
 
 
+def test_config_proxy_default_validation_and_persistence(tmp_path):
+    path = tmp_path / "config.yaml"
+    manager = ConfigManager(path)
+    assert DEFAULT_CONFIG["proxy"] == ""
+    assert manager.resolved["proxy"] == ""
+    assert manager.public()["proxy"] == ""
+
+    manager.update({"proxy": "  http://127.0.0.1:19999  "})
+    assert manager.resolved["proxy"] == "http://127.0.0.1:19999"
+    assert manager.public()["proxy"] == "http://127.0.0.1:19999"
+    reloaded = ConfigManager(path)
+    assert reloaded.resolved["proxy"] == "http://127.0.0.1:19999"
+
+    manager.update({"proxy": "https://proxy.example.com:8443"})
+    assert ConfigManager(path).resolved["proxy"] == "https://proxy.example.com:8443"
+
+    manager.update({"proxy": ""})
+    assert manager.resolved["proxy"] == ""
+    assert ConfigManager(path).resolved["proxy"] == ""
+
+    for bad in (
+        "   ",
+        "ftp://127.0.0.1:21",
+        "socks5://127.0.0.1:1080",
+        "http://",
+        "https:///path",
+        "http://:8080",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+        "http://exa mple.com",
+        "not-a-url",
+        123,
+        None,
+        True,
+        ["http://127.0.0.1:19999"],
+    ):
+        with pytest.raises(ConfigError):
+            manager.update({"proxy": bad})
+    assert manager.resolved["proxy"] == ""
+
+
 def test_session_atomic_write_and_traversal(tmp_path):
     store = SessionStore(tmp_path)
     meta = store.create_session(1_700_000_000_000, title="测试会议")

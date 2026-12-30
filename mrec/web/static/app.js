@@ -92,7 +92,6 @@
     configLoaded: false,
     configLoading: false,
     configError: null,
-    proxyInfo: null,
     detail: null,
     detailSeq: 0,
     detailRefreshTimer: null,
@@ -3161,6 +3160,7 @@
     saving: {},
     results: {},
     captureResult: null,
+    proxyResult: null,
     activeRole: 'llm',
     devices: { loaded: false, loading: false, data: null, error: '' },
     deviceTesting: {},
@@ -3367,6 +3367,11 @@
   function setCaptureResult(result) {
     configUi.captureResult = result || null;
     fillResultInto($('#capture-result'), result || null);
+  }
+
+  function setProxyResult(result) {
+    configUi.proxyResult = result || null;
+    fillResultInto($('#proxy-result'), result || null);
   }
 
   function configErrorInfo(error, strong) {
@@ -4476,42 +4481,94 @@
     );
   }
 
-  function buildProxyCard() {
-    const info = state.proxyInfo;
-    if (!info || typeof info !== 'object') return null;
-    const proxies = Array.isArray(info.proxies) ? info.proxies.filter(Boolean) : [];
-    const adjusted = Boolean(info.adjusted);
-    if (!proxies.length && !adjusted) return null;
-    const fields = [];
-    if (proxies.length) {
-      fields.push(el('div', {},
-        el('div', { class: 'server-field-label', text: 'PROXY' }),
-        el('div', { class: 'server-field-value', text: proxies.join(' · ') }),
-      ));
-    }
-    if (info.no_proxy) {
-      fields.push(el('div', {},
-        el('div', { class: 'server-field-label', text: 'NO PROXY' }),
-        el('div', { class: 'server-field-value', text: info.no_proxy }),
-      ));
-    }
-    const notes = [];
-    if (adjusted) {
-      notes.push(`系统 NO_PROXY 含有部分客户端无法解析的写法，已自动规范化为「${info.normalized_no_proxy || '（空）'}」，直连白名单不受影响。`);
-    }
-    if (proxies.length) {
-      notes.push('AI 请求会经过上面列出的系统代理；若服务商无法访问，请确认代理可用，或把对应域名加入系统 NO_PROXY。');
-    }
-    return el('section', { class: 'server-card card', attrs: { 'aria-label': '系统代理信息' } },
+  function buildProxyCard(cfg) {
+    const currentProxy = cfg.proxy ?? '';
+    const input = el('input', {
+      class: 'input', id: 'cfg-proxy', type: 'text', value: currentProxy,
+      dataset: { field: 'proxy' },
+      attrs: {
+        placeholder: 'http://127.0.0.1:19999',
+        autocomplete: 'off', spellcheck: 'false',
+        'aria-describedby': 'cfg-proxy-hint',
+      },
+      on: { input: clearInvalidOnInput },
+    });
+    const saveButton = el('button', {
+      class: 'btn btn-primary', type: 'button', id: 'save-proxy-btn',
+      on: { click: () => saveProxyConfig(input, saveButton) },
+    }, icon('check'), '保存代理设置');
+    const stored = configUi.proxyResult || null;
+    const resultBox = el('div', {
+      class: `role-result${stored ? ' is-visible' : ''}`, id: 'proxy-result',
+      dataset: { tone: stored ? (stored.tone || 'pending') : 'pending' },
+      attrs: { role: 'status', 'aria-live': 'polite' },
+    });
+    if (stored) fillResultInto(resultBox, stored);
+    return el('section', { class: 'server-card card proxy-card', attrs: { 'aria-label': '系统代理设置' } },
       el('div', {},
         el('div', { class: 'server-title' }, icon('info'), '系统代理'),
-        el('p', { class: 'server-text', text: 'mrec 沿用系统代理环境变量访问 AI 服务商。以下信息只读，用于排查「配置了模型却连接不上」的问题。' }),
+        el('p', { class: 'server-text', text: '留空则直连、不使用系统代理；填写后 AI 请求与检查更新均通过该代理。' }),
       ),
-      el('div', {},
-        el('div', { class: 'server-fields' }, fields),
-        notes.map((text) => el('p', { class: 'server-ro-note' }, icon('info'), text)),
+      el('div', { class: 'proxy-form' },
+        el('div', { class: 'field' },
+          el('label', { for: 'cfg-proxy', text: '代理地址（proxy）' }),
+          input,
+          el('p', {
+            class: 'field-hint', id: 'cfg-proxy-hint',
+            text: '仅支持 http:// 或 https:// 地址（需包含 host），例如 http://127.0.0.1:19999；留空表示直连，不读取系统或环境代理。',
+          }),
+        ),
+        el('div', { class: 'capture-actions' }, saveButton, resultBox),
       ),
     );
+  }
+
+  function setProxySaveBusy(button, busy) {
+    if (!button) return;
+    button.disabled = busy;
+    clear(button);
+    if (busy) {
+      button.appendChild(el('span', { class: 'spinner' }));
+      button.appendChild(document.createTextNode('正在保存…'));
+    } else {
+      button.appendChild(icon('check'));
+      button.appendChild(document.createTextNode('保存代理设置'));
+    }
+  }
+
+  async function saveProxyConfig(input, button) {
+    if (configUi.saving.proxy) return;
+    const proxy = String(input && input.value ? input.value : '').trim();
+    configUi.saving.proxy = true;
+    setProxySaveBusy(button, true);
+    setProxyResult({ tone: 'pending', message: '正在保存代理设置…' });
+    try {
+      const updated = await apiPut('/api/config', { proxy });
+      if (updated && typeof updated === 'object') {
+        state.config = updated;
+        state.configLoaded = true;
+        state.configError = null;
+      }
+      configUi.saving.proxy = false;
+      configUi.proxyResult = {
+        tone: 'success', strong: '已保存',
+        message: proxy ? 'AI 请求、连接测试与检查更新将通过该代理。' : '已切换为直连，不使用系统代理。',
+      };
+      toast('已保存系统代理设置。', 'success');
+      if (state.route.name === 'config') renderConfig();
+    } catch (error) {
+      configUi.saving.proxy = false;
+      if (button && button.isConnected) setProxySaveBusy(button, false);
+      if (input && input.isConnected) {
+        input.classList.add('is-invalid');
+        input.setAttribute('aria-invalid', 'true');
+      }
+      const info = configErrorInfo(error, '保存失败');
+      setProxyResult(info);
+      toast(info.message, 'error');
+    } finally {
+      configUi.saving.proxy = false;
+    }
   }
 
   function renderConfig() {
@@ -4557,8 +4614,7 @@
     page.appendChild(buildAiModelCard(cfg));
     page.appendChild(buildCaptureCard(cfg));
     page.appendChild(buildServerCard(cfg));
-    const proxyCard = buildProxyCard();
-    if (proxyCard) page.appendChild(proxyCard);
+    page.appendChild(buildProxyCard(cfg));
     root.appendChild(page);
     loadAudioDevices();
   }
@@ -4599,21 +4655,10 @@
     if (first && state.route.name === 'config') renderConfig();
   }
 
-  async function loadProxyInfo() {
-    try {
-      const info = await apiGet('/api/config/proxy');
-      state.proxyInfo = info && typeof info === 'object' ? info : null;
-    } catch (error) {
-      state.proxyInfo = null;
-    }
-    if (state.route.name === 'config') renderConfig();
-  }
-
   function openConfig() {
     if (state.route.name !== 'config') return;
     renderConfig();
     loadConfig();
-    loadProxyInfo();
     if (!MODEL_CATALOG.loaded) loadModelCatalog();
   }
 

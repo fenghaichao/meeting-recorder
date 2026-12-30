@@ -401,11 +401,12 @@ class Pipeline:
             except Exception:
                 pass
 
-    def _make_client(self, role_name: str, role_cfg: Mapping[str, Any]) -> Any:
+    def _make_client(self, role_name: str, role_cfg: Mapping[str, Any], *, proxy: str = "") -> Any:
         client = _call_with_supported_kwargs(
             OpenAICompatibleClient,
             role_cfg,
             role_name=role_name,
+            proxy=proxy,
         )
         ensure = getattr(client, "ensure_protocol", None)
         if callable(ensure):
@@ -470,6 +471,8 @@ class Pipeline:
         try:
             self._enter_stage(session_id, state, "prepare", 1, "读取配置并校验 AI 角色")
             config = self.config_manager.resolved
+            proxy = config.get("proxy") if isinstance(config, Mapping) else ""
+            proxy = proxy if isinstance(proxy, str) else ""
             raw_ai = config.get("ai") if isinstance(config, Mapping) else {}
             ai_cfg = dict(raw_ai) if isinstance(raw_ai, Mapping) else {}
             capture_cfg = config.get("capture") if isinstance(config, Mapping) else {}
@@ -511,21 +514,21 @@ class Pipeline:
             asr_client: Any = None
             if has_audio:
                 _require_role_config("asr", asr_cfg)
-                asr_client = self._make_client("asr", asr_cfg)
+                asr_client = self._make_client("asr", asr_cfg, proxy=proxy)
                 clients.append(asr_client)
 
             _require_role_config("llm", llm_cfg)
-            llm_client = self._make_client("llm", llm_cfg)
+            llm_client = self._make_client("llm", llm_cfg, proxy=proxy)
             clients.append(llm_client)
 
             ocr_client: Any = None
             if _role_is_configured(ocr_cfg):
-                ocr_client = self._make_client("ocr", ocr_cfg)
+                ocr_client = self._make_client("ocr", ocr_cfg, proxy=proxy)
                 clients.append(ocr_client)
 
             vision_client: Any = None
             if _role_is_configured(vision_cfg):
-                vision_client = self._make_client("vision", vision_cfg)
+                vision_client = self._make_client("vision", vision_cfg, proxy=proxy)
                 clients.append(vision_client)
 
             # ---------- 音频准备 ----------

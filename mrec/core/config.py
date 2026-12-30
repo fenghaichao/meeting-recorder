@@ -12,6 +12,7 @@ import re
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -24,6 +25,7 @@ _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "proxy": "",
     "capture": {
         "probe_interval_ms": 1000,
         "probe_width": 480,
@@ -137,10 +139,35 @@ def _require_number(value: Any, name: str, low: float, high: float) -> None:
         raise ConfigError(f"{name} 必须是 {low}–{high} 的数字")
 
 
+def _require_proxy_url(value: Any) -> None:
+    if not isinstance(value, str):
+        raise ConfigError("proxy 必须是字符串")
+    if not value:
+        return
+    raw = value.strip()
+    if not raw:
+        raise ConfigError("proxy 不能是空白字符串；留空请使用空字符串")
+    if any(char.isspace() for char in raw):
+        raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）")
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）") from None
+    if parts.scheme.lower() not in {"http", "https"} or not host:
+        raise ConfigError("proxy 必须是合法的 http:// 或 https:// 代理地址（需包含 host）")
+    if port is not None and port <= 0:
+        raise ConfigError("proxy 端口必须在 1–65535 之间")
+
+
 def validate_config(config: dict[str, Any]) -> None:
     """校验已合并的配置；失败抛出 ConfigError。"""
     if not isinstance(config, dict):
         raise ConfigError("配置根节点必须是映射")
+    if "proxy" not in config:
+        raise ConfigError("缺少配置项：proxy")
+    _require_proxy_url(config["proxy"])
     for section in ("capture", "hotkeys", "ai", "server", "processing", "update"):
         if not isinstance(config.get(section), dict):
             raise ConfigError(f"缺少配置段：{section}")
@@ -218,6 +245,8 @@ def validate_config(config: dict[str, Any]) -> None:
 
 def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
     """规范化派生配置：开启整段说话人分离时 ASR 有效超时固定为 3600 秒。"""
+    if isinstance(config, dict) and isinstance(config.get("proxy"), str):
+        config["proxy"] = config["proxy"].strip()
     ai = config.get("ai") if isinstance(config, dict) else None
     if isinstance(ai, dict):
         asr = ai.get("asr")

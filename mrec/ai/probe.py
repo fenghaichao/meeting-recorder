@@ -33,6 +33,7 @@ def test_role_connection(
     *,
     sleep: Callable[[float], None] | None = None,
     http_client: httpx.Client | None = None,
+    proxy: str = "",
 ) -> dict[str, Any]:
     """对指定角色发起一次最小真实请求，返回 ``{ok, message, latency_ms}``。
 
@@ -63,6 +64,7 @@ def test_role_connection(
             role_name=role_name,
             sleep=sleep,
             http_client=http_client,
+            proxy=proxy,
         )
         protocol = client.protocol
         is_asr = role_name.lower() == "asr" or protocol in {"minimax_asr", "minimax_speech_to_text"}
