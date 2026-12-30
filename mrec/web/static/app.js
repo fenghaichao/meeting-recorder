@@ -102,7 +102,9 @@
     actionBusy: '',
     processBusyId: '',
     deleteBusyId: '',
+    archiveBusyId: '',
     importBusy: false,
+    trash: { entries: [], loaded: false, loading: false, error: null, seq: 0, clearing: false },
     update: { result: null, checking: false, dismissed: false },
     titleDraft: '',
     lastNotifiedStartId: null,
@@ -219,6 +221,20 @@
     return `${pad2(Math.floor(total / 3600))}:${pad2(Math.floor((total % 3600) / 60))}:${pad2(total % 60)}`;
   }
 
+  function formatBytes(value) {
+    const bytes = Math.max(0, Number(value) || 0);
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let size = bytes;
+    let unit = -1;
+    do {
+      size /= 1024;
+      unit += 1;
+    } while (size >= 1024 && unit < units.length - 1);
+    const digits = size >= 100 ? 0 : size >= 10 ? 1 : 2;
+    return `${size.toFixed(digits)} ${units[unit]}`;
+  }
+
   function formatHotkey(value, fallback) {
     const raw = String(value || fallback || '').trim();
     if (!raw) return '';
@@ -248,6 +264,10 @@
   function statusPill(status, extraClass = '') {
     const info = statusInfo(status);
     return el('span', { class: `status-pill ${extraClass}`.trim(), dataset: { tone: info.tone } }, el('span', { class: 'status-dot' }), info.label);
+  }
+
+  function archivedBadge(extraClass = '') {
+    return el('span', { class: `status-pill archived-pill ${extraClass}`.trim(), dataset: { tone: 'archived' } }, icon('archive', 'icon icon-sm'), '已归档');
   }
 
   function normalizeState(raw) {
@@ -309,6 +329,7 @@
 
   function canProcessSession(meta) {
     if (!meta || !meta.id) return false;
+    if (meta.archived) return false;
     const st = meta.status;
     if (!['stopped', 'interrupted', 'failed', 'done'].includes(st)) return false;
     if (state.apiState.active_session_id === meta.id) return false;
@@ -319,10 +340,32 @@
 
   function processDisabledReason(meta) {
     if (!meta) return '';
+    if (meta.archived) return '已归档的会话仅保留智能纪要，不能重新进行 AI 处理。';
     if (meta.status === 'recording' || meta.status === 'paused') return '请先停止录制，再开始 AI 处理。';
     if (meta.status === 'processing' || sessionIsProcessing(meta.id)) return '这场会话正在 AI 处理中。';
     if (processingOtherSession(meta.id)) return '已有其他会话正在处理，请等待完成后再试。';
     if (meta.status === 'idle') return '当前没有可处理的会话。';
+    return '';
+  }
+
+  function canArchiveSession(meta) {
+    if (!meta || !meta.id) return false;
+    if (meta.archived) return false;
+    if (['recording', 'paused', 'processing'].includes(meta.status)) return false;
+    if (state.apiState.active_session_id === meta.id) return false;
+    if (sessionIsProcessing(meta.id)) return false;
+    if (state.apiState.session && state.apiState.session.id === meta.id && ['recording', 'paused', 'processing'].includes(state.apiState.status)) return false;
+    if (!meta.has_summary) return false;
+    return true;
+  }
+
+  function archiveDisabledReason(meta) {
+    if (!meta) return '';
+    if (meta.archived) return '这场会话已经归档，不能重复归档。';
+    if (meta.status === 'recording' || meta.status === 'paused') return '录制或暂停中的会话不能归档，请先停止并保存。';
+    if (meta.status === 'processing' || sessionIsProcessing(meta.id)) return '这场会话正在 AI 处理中，完成后才能归档。';
+    if (state.apiState.active_session_id === meta.id || (state.apiState.session && state.apiState.session.id === meta.id && ['recording', 'paused', 'processing'].includes(state.apiState.status))) return '当前活跃或处理中的会话不能归档。';
+    if (!meta.has_summary) return '尚未生成智能纪要，无法归档；请先完成 AI 处理。';
     return '';
   }
 
@@ -337,6 +380,7 @@
 
   function canReportSession(meta) {
     if (!meta) return false;
+    if (meta.archived) return false;
     if (meta.reports && typeof meta.reports === 'object') return Boolean(meta.reports.html);
     return meta.status === 'done';
   }
@@ -560,6 +604,7 @@
     const parts = raw.split('/').filter(Boolean);
     if (parts.length === 0) return { name: 'dashboard', id: null };
     if (parts[0] === 'sessions' && parts.length === 1) return { name: 'history', id: null };
+    if (parts[0] === 'trash' && parts.length === 1) return { name: 'trash', id: null };
     if (parts[0] === 'config' && parts.length === 1) return { name: 'config', id: null };
     if (parts[0] === 'session' && parts[1]) {
       let id = parts[1];
@@ -569,7 +614,7 @@
     return { name: 'notfound', id: null };
   }
 
-  const PAGE_TITLES = { dashboard: '主控台', history: '历史会话', detail: '会议详情', config: '设置', notfound: '页面不存在' };
+  const PAGE_TITLES = { dashboard: '主控台', history: '历史会话', trash: '回收站', detail: '会议详情', config: '设置', notfound: '页面不存在' };
 
   function updateNavAndTitle() {
     const route = state.route;
@@ -623,6 +668,10 @@
     } else if (route.name === 'history') {
       renderHistory();
       refreshSessions({ silent: true });
+      syncSSE();
+    } else if (route.name === 'trash') {
+      renderTrash();
+      refreshTrash({ silent: true });
       syncSSE();
     } else if (route.name === 'detail') {
       loadDetail(route.id);
@@ -908,6 +957,7 @@
       const id = route.id;
       if (!id) return null;
       if (state.detail && state.detail.sessionId === id && state.detail.errorStatus === 404) return null;
+      if (state.detail && state.detail.sessionId === id && state.detail.data && state.detail.data.meta && state.detail.data.meta.archived) return null;
       const metaStatus = state.detail && state.detail.data && state.detail.data.meta ? state.detail.data.meta.status : '';
       const live = id === s.active_session_id || id === s.processing_session_id
         || (s.session && s.session.id === id && ['recording', 'paused', 'processing'].includes(s.status))
@@ -1789,7 +1839,7 @@
     return state.sessions.filter((meta) => {
       if (status !== 'all' && meta.status !== status) return false;
       if (!query) return true;
-      const haystack = [meta.title, meta.id, statusInfo(meta.status).label, meta.status].map((v) => String(v || '').toLowerCase()).join(' ');
+      const haystack = [meta.title, meta.id, statusInfo(meta.status).label, meta.status, meta.archived ? '已归档 archived' : ''].map((v) => String(v || '').toLowerCase()).join(' ');
       return haystack.includes(query);
     });
   }
@@ -1860,29 +1910,38 @@
     filtered.forEach((meta) => {
       const id = String(meta.id || '');
       const title = String(meta.title || '未命名会议');
+      const archived = Boolean(meta.archived);
       const originalIndex = state.sessions.findIndex((item) => item.id === meta.id);
-      const busy = Boolean(state.actionBusy || state.processBusyId || state.deleteBusyId);
+      const busy = Boolean(state.actionBusy || state.processBusyId || state.deleteBusyId || state.archiveBusyId);
       const reportOk = canReportSession(meta);
       const processOk = canProcessSession(meta) && !busy;
+      const archiveOk = canArchiveSession(meta) && !busy;
       const deleteOk = canDeleteSession(meta) && !busy;
       const processing = meta.status === 'processing' || sessionIsProcessing(id);
       const processLabel = state.processBusyId === id ? '正在启动…' : processing ? '处理中' : (meta.status === 'failed' || meta.status === 'interrupted') ? '继续处理' : meta.status === 'done' ? '重新处理' : 'AI 处理';
-      const row = el('article', { class: 'session-row', dataset: { sessionId: id } },
+      const row = el('article', { class: `session-row${archived ? ' is-archived' : ''}`, dataset: { sessionId: id, archived: archived ? 'true' : 'false' } },
         el('div', { class: 'session-row-main' },
           el('span', { class: 'session-row-index', text: pad2((originalIndex >= 0 ? originalIndex : 0) + 1) }),
           el('div', { class: 'session-row-body' },
             el('div', { class: 'session-row-title-line' },
               el('h2', { class: 'session-row-title' }, el('a', { href: `#/session/${encodeURIComponent(id)}`, text: title })),
+              archived ? archivedBadge() : null,
               statusPill(meta.status),
             ),
             el('div', { class: 'session-row-id', text: `ID · ${id}` }),
-            el('div', { class: 'session-row-stats' },
-              el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: formatDateTime(meta.created_at) })),
-              el('span', { class: 'session-stat' }, icon('timer'), el('span', { class: 'mono', text: formatDuration(meta.duration_ms) })),
-              el('span', { class: 'session-stat' }, icon('image'), el('span', { class: 'mono', text: `${Number(meta.frames_count) || 0} 张截图` })),
-              el('span', { class: 'session-stat' }, icon('flag'), el('span', { class: 'mono', text: `${Number(meta.marks_count) || 0} 个标记` })),
-            ),
-            meta.error ? el('div', { class: 'session-row-error' }, icon('alert'), el('span', { text: String(meta.error) })) : null,
+            archived
+              ? el('div', { class: 'session-row-stats' },
+                el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: formatDateTime(meta.created_at) })),
+                el('span', { class: 'session-stat' }, icon('archive'), el('span', { class: 'mono', text: meta.archived_at ? `归档于 ${formatDateTime(meta.archived_at)}` : '已归档' })),
+                el('span', { class: 'session-stat' }, icon('sparkles'), el('span', { class: 'mono', text: '仅保留智能纪要' })),
+              )
+              : el('div', { class: 'session-row-stats' },
+                el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: formatDateTime(meta.created_at) })),
+                el('span', { class: 'session-stat' }, icon('timer'), el('span', { class: 'mono', text: formatDuration(meta.duration_ms) })),
+                el('span', { class: 'session-stat' }, icon('image'), el('span', { class: 'mono', text: `${Number(meta.frames_count) || 0} 张截图` })),
+                el('span', { class: 'session-stat' }, icon('flag'), el('span', { class: 'mono', text: `${Number(meta.marks_count) || 0} 个标记` })),
+              ),
+            meta.error && !archived ? el('div', { class: 'session-row-error' }, icon('alert'), el('span', { text: String(meta.error) })) : null,
           ),
         ),
         el('div', { class: 'session-row-side' },
@@ -1890,15 +1949,20 @@
             el('a', { class: 'btn btn-sm btn-primary', href: `#/session/${encodeURIComponent(id)}`, attrs: { 'aria-label': `打开会话：${title}` } }, icon('arrow-right'), '打开'),
             reportOk
               ? el('a', { class: 'btn btn-sm btn-ghost', href: reportUrl(id), target: '_blank', rel: 'noopener', attrs: { 'aria-label': `打开报告：${title}` } }, icon('file-text'), '报告')
-              : el('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true, attrs: { title: '完成 AI 处理并生成报告后可查看' } }, icon('file-text'), '报告'),
+              : el('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true, attrs: { title: archived ? '已归档会话仅保留智能纪要，不提供报告' : '完成 AI 处理并生成报告后可查看' } }, icon('file-text'), '报告'),
             el('button', {
               class: 'btn btn-sm btn-ghost', type: 'button', disabled: !processOk,
               attrs: { title: processOk ? '开始 / 继续 AI 处理（仅调用已配置的 AI 服务）' : (processDisabledReason(meta) || '当前不可开始处理') },
               on: { click: () => handleProcessSession(id) },
             }, icon(processing ? 'sparkles' : 'sparkles'), processLabel),
             el('button', {
+              class: 'btn btn-sm btn-ghost', type: 'button', disabled: !archiveOk,
+              attrs: { title: archiveOk ? '归档：仅保留智能纪要，其余文件移入回收站' : (archiveDisabledReason(meta) || '当前不可归档') },
+              on: { click: () => confirmArchiveSession(meta) },
+            }, icon('archive'), state.archiveBusyId === id ? '归档中…' : '归档'),
+            el('button', {
               class: 'btn btn-sm btn-danger', type: 'button', disabled: !deleteOk,
-              attrs: { title: deleteOk ? '永久删除这场会话' : (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') },
+              attrs: { title: deleteOk ? (archived ? '永久删除这场已归档会话（不影响回收站）' : '永久删除这场会话') : (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') },
               on: { click: () => confirmDeleteSession(meta) },
             }, icon('trash'), state.deleteBusyId === id ? '删除中…' : '删除'),
           ),
@@ -1945,15 +2009,20 @@
   function confirmDeleteSession(meta) {
     if (!meta || !meta.id || state.deleteBusyId) return;
     const title = String(meta.title || '未命名会议');
+    const archived = Boolean(meta.archived);
     openConfirmModal({
       kicker: 'DELETE SESSION',
-      title: '永久删除这场会话？',
+      title: archived ? '永久删除这场已归档会话？' : '永久删除这场会话？',
       confirmLabel: '永久删除',
       cancelLabel: '保留会话',
       body: [
         el('p', {}, '即将删除 ', el('strong', { text: title }), '。'),
         el('p', { class: 'field-hint', text: `会话编号：${meta.id}` }),
-        el('div', { class: 'modal-warn' }, icon('alert'), el('span', { text: '将永久删除这场会话的音频、截图、逐字稿、纪要、报告与缓存文件，且无法恢复。' })),
+        el('div', { class: 'modal-warn' }, icon('alert'), el('span', {
+          text: archived
+            ? '将永久删除这场已归档会话剩余的元数据与智能纪要，且无法恢复。回收站中已移出的素材不会被删除，仍可在回收站中清空。'
+            : '将永久删除这场会话的音频、截图、逐字稿、纪要、报告与缓存文件，且无法恢复。',
+        })),
       ],
       onConfirm: async () => {
         state.deleteBusyId = meta.id;
@@ -1974,6 +2043,230 @@
         } finally {
           state.deleteBusyId = '';
           refreshActionViews();
+        }
+      },
+    });
+  }
+
+  function confirmArchiveSession(meta) {
+    if (!meta || !meta.id || state.archiveBusyId) return;
+    if (!canArchiveSession(meta)) {
+      toast(archiveDisabledReason(meta) || '当前不能归档这场会话。', 'warn');
+      return;
+    }
+    const title = String(meta.title || '未命名会议');
+    openConfirmModal({
+      kicker: 'ARCHIVE SESSION',
+      title: '归档这场会话？',
+      confirmLabel: '确认归档',
+      confirmIcon: 'archive',
+      confirmTone: 'primary',
+      cancelLabel: '暂不归档',
+      body: [
+        el('p', {}, '即将归档 ', el('strong', { text: title }), '。'),
+        el('p', { class: 'field-hint', text: `会话编号：${meta.id}` }),
+        el('div', { class: 'modal-warn' }, icon('archive'), el('span', {
+          text: '归档后仅保留智能纪要（meta.json 与 summary.json / summary.md）；音频、截图、逐字稿、报告与缓存等其余文件将全部移入回收站，清空回收站后无法恢复。',
+        })),
+      ],
+      onConfirm: async () => {
+        state.archiveBusyId = meta.id;
+        refreshActionViews();
+        try {
+          await apiPost(`/api/sessions/${encodeURIComponent(meta.id)}/archive`);
+          toast('会话已归档：仅保留智能纪要，其余文件已移入回收站。', 'success');
+          await refreshState({ silent: true, force: true });
+          await refreshSessions({ silent: true });
+          await refreshTrash({ silent: true });
+          if (state.route.name === 'detail' && state.route.id === meta.id) await loadDetail(meta.id, { silent: true });
+          if (state.route.name === 'history') renderHistoryList();
+          if (state.route.name === 'trash') renderTrashList();
+        } catch (error) {
+          notifyErrorOnce(error && error.message ? error.message : '归档失败，请稍后重试。');
+        } finally {
+          state.archiveBusyId = '';
+          refreshActionViews();
+        }
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Trash
+  // ------------------------------------------------------------------------
+  async function refreshTrash(options = {}) {
+    const { silent = false } = options;
+    const seq = ++state.trash.seq;
+    state.trash.loading = true;
+    try {
+      const raw = await apiGet('/api/trash');
+      if (seq !== state.trash.seq) return;
+      const list = raw && Array.isArray(raw.entries) ? raw.entries : (Array.isArray(raw) ? raw : []);
+      state.trash.entries = list.filter((item) => item && typeof item === 'object');
+      state.trash.loaded = true;
+      state.trash.error = null;
+      state.trash.loading = false;
+      if (state.route.name === 'trash') renderTrashList();
+    } catch (error) {
+      if (seq !== state.trash.seq) return;
+      state.trash.loading = false;
+      state.trash.error = error && error.message ? error.message : '回收站加载失败';
+      if (state.route.name === 'trash') {
+        renderTrashList();
+        if (state.trash.loaded && !silent) notifyErrorOnce(state.trash.error);
+      }
+    }
+  }
+
+  function updateTrashClearButton() {
+    const button = $('#trash-clear-btn');
+    if (!button) return;
+    const disabled = !state.trash.loaded || !state.trash.entries.length || state.trash.clearing;
+    button.disabled = disabled;
+    button.title = state.trash.clearing
+      ? '正在清空回收站…'
+      : (state.trash.entries.length ? '永久删除回收站中的全部文件，不可恢复' : '回收站已经是空的');
+    const label = $('#trash-clear-label');
+    if (label) label.textContent = state.trash.clearing ? '正在清空…' : '清空回收站';
+  }
+
+  function renderTrash() {
+    const root = $('#view-root');
+    if (!root) return;
+    clear(root);
+    const view = el('div', { class: 'trash-page', id: 'trash-view' });
+    const head = el('div', { class: 'page-head' },
+      el('div', { class: 'page-head-copy' },
+        el('span', { class: 'kicker', text: 'TRASH / 回收站' }),
+        el('h1', { class: 'page-title' }, '回收站', el('span', { class: 'title-dot', text: '.' })),
+        el('p', { class: 'page-lede', text: '归档会话时移出的音频、截图、逐字稿与报告等原始素材暂存在这里；清空后不可恢复。' }),
+      ),
+      el('div', { class: 'head-actions' },
+        el('button', {
+          class: 'btn btn-ghost', type: 'button',
+          on: { click: () => { refreshTrash({ silent: false }); toast('正在刷新回收站…', 'info', { duration: 1500 }); } },
+        }, icon('refresh'), '刷新列表'),
+        el('button', {
+          class: 'btn btn-danger', id: 'trash-clear-btn', type: 'button',
+          disabled: !state.trash.loaded || !state.trash.entries.length || state.trash.clearing,
+          attrs: { title: state.trash.entries.length ? '永久删除回收站中的全部文件，不可恢复' : '回收站已经是空的' },
+          on: { click: () => confirmClearTrash() },
+        }, icon('trash'), el('span', { id: 'trash-clear-label', text: state.trash.clearing ? '正在清空…' : '清空回收站' })),
+      ),
+    );
+    const toolbar = el('div', { class: 'toolbar card trash-toolbar' },
+      el('div', { class: 'trash-toolbar-note' }, icon('archive'),
+        el('span', { text: '按归档会话分组展示；清空回收站只删除这里的素材，不影响历史会话中保留的智能纪要。' })),
+      el('div', { class: 'toolbar-stats', id: 'trash-stats', attrs: { 'aria-live': 'polite' } }),
+    );
+    appendChildren(view, [head, toolbar, el('div', { id: 'trash-list' })]);
+    root.appendChild(view);
+    renderTrashList();
+  }
+
+  function renderTrashList() {
+    updateTrashClearButton();
+    const entries = state.trash.entries;
+    const stats = $('#trash-stats');
+    if (stats) {
+      clear(stats);
+      const totalBytes = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.size_bytes) || 0), 0);
+      const totalFiles = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.file_count) || 0), 0);
+      stats.append(
+        el('span', { class: 'toolbar-stat' }, el('strong', { text: String(entries.length) }), '组归档'),
+        el('span', { class: 'toolbar-stat' }, el('strong', { text: String(totalFiles) }), '个文件'),
+        el('span', { class: 'toolbar-stat' }, el('strong', { text: formatBytes(totalBytes) }), '占用'),
+      );
+    }
+    const container = $('#trash-list');
+    if (!container) return;
+    clear(container);
+    if (!state.trash.loaded) {
+      if (state.trash.error) {
+        container.appendChild(el('section', { class: 'card empty-state' },
+          el('span', { class: 'empty-art' }, icon('alert')),
+          el('div', { class: 'empty-title', text: '回收站暂时不可用' }),
+          el('div', { class: 'empty-text', text: state.trash.error }),
+          el('div', { class: 'empty-actions' }, el('button', { class: 'btn btn-primary', type: 'button', on: { click: () => refreshTrash({ silent: false }) } }, icon('refresh'), '重试')),
+        ));
+      } else {
+        container.appendChild(el('div', { class: 'history-loading' }, el('span', { class: 'spinner spinner-dark' }), '正在读取回收站…'));
+      }
+      return;
+    }
+    if (!entries.length) {
+      container.appendChild(el('section', { class: 'card empty-state' },
+        el('span', { class: 'empty-art' }, icon('trash', 'icon icon-lg')),
+        el('h2', { class: 'empty-title', text: '回收站是空的' }),
+        el('p', { class: 'empty-text', text: '归档会话时，原始音频、截图、逐字稿与报告等文件会移到这里。当前没有需要清理的内容。' }),
+        el('div', { class: 'empty-actions' }, el('a', { class: 'btn btn-ghost', href: '#/sessions' }, icon('history'), '回到历史会话')),
+      ));
+      return;
+    }
+    const list = el('div', { class: 'trash-list' });
+    entries.forEach((entry) => {
+      const id = String(entry.session_id || '');
+      const title = String(entry.title || '未命名会议');
+      const fileCount = Math.max(0, Number(entry.file_count) || 0);
+      const sizeBytes = Math.max(0, Number(entry.size_bytes) || 0);
+      const files = Array.isArray(entry.files) ? entry.files : [];
+      const preview = files.slice(0, 4).map((item) => (item && item.path ? String(item.path) : '')).filter(Boolean).join('、');
+      list.appendChild(el('article', { class: 'card trash-row', dataset: { sessionId: id } },
+        el('div', { class: 'trash-row-main' },
+          el('span', { class: 'trash-row-icon' }, icon('archive')),
+          el('div', { class: 'trash-row-body' },
+            el('div', { class: 'trash-row-title-line' },
+              el('h2', { class: 'trash-row-title', text: title }),
+              el('span', { class: 'chip' }, `${fileCount} 个文件`),
+              el('span', { class: 'chip chip-mono', text: formatBytes(sizeBytes) }),
+            ),
+            el('div', { class: 'trash-row-id', text: `原会话 ID · ${id}` }),
+            el('div', { class: 'trash-row-stats' },
+              el('span', { class: 'session-stat' }, icon('clock'), el('span', { class: 'mono', text: `归档于 ${formatDateTime(entry.archived_at)}` })),
+              el('span', { class: 'session-stat' }, icon('history'), el('span', { text: '智能纪要仍保留在历史会话' })),
+            ),
+            preview ? el('div', { class: 'trash-row-files', text: `包含：${preview}${files.length > 4 ? ` 等 ${files.length} 个文件` : ''}` }) : null,
+          ),
+        ),
+      ));
+    });
+    container.appendChild(list);
+  }
+
+  function confirmClearTrash() {
+    if (state.trash.clearing) return;
+    const entries = state.trash.entries;
+    if (!entries.length) {
+      toast('回收站已经是空的。', 'info');
+      updateTrashClearButton();
+      return;
+    }
+    const totalFiles = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.file_count) || 0), 0);
+    openConfirmModal({
+      kicker: 'EMPTY TRASH',
+      title: '清空回收站？',
+      confirmLabel: '永久清空',
+      cancelLabel: '保留回收站',
+      confirmTone: 'danger',
+      body: [
+        el('p', {}, '回收站中有 ', el('strong', { text: `${entries.length} 组归档会话` }), `，共 ${totalFiles} 个文件。`),
+        el('div', { class: 'modal-warn' }, icon('alert'), el('span', {
+          text: '将永久删除回收站中的全部文件，清空后无法恢复；此操作不会影响历史会话中保留的智能纪要。',
+        })),
+      ],
+      onConfirm: async () => {
+        state.trash.clearing = true;
+        updateTrashClearButton();
+        try {
+          const result = await apiDelete('/api/trash');
+          const removed = result && Number.isFinite(Number(result.removed)) ? Number(result.removed) : entries.length;
+          toast(removed > 0 ? `回收站已清空（移除 ${removed} 组归档）。` : '回收站已清空。', 'success');
+          await refreshTrash({ silent: true });
+        } catch (error) {
+          notifyErrorOnce(error && error.message ? error.message : '清空回收站失败，请稍后重试。');
+        } finally {
+          state.trash.clearing = false;
+          if (state.route.name === 'trash') renderTrashList();
         }
       },
     });
@@ -2230,6 +2523,10 @@
   // Session detail
   // ------------------------------------------------------------------------
   const DETAIL_TABS = [['timeline', '时间轴'], ['frames', '截图'], ['pipeline', 'AI 处理状态'], ['reports', '报告与导出']];
+  const ARCHIVED_SUMMARY_SECTIONS = [
+    ['topics', '核心议题'], ['decisions', '决议'], ['todos', '待办'],
+    ['risks', '风险与分歧'], ['open_questions', '未决问题'], ['keyframes', '关键画面'],
+  ];
   const PIPELINE_STAGES = [
     ['prepare', '准备会话'], ['audio', '音频准备'], ['asr', '语音转写'], ['ocr', '截图 OCR'],
     ['vision', '视觉理解'], ['summary', '纪要生成'], ['report', '报告生成'], ['cleanup', '清理与收尾'],
@@ -2240,6 +2537,7 @@
     const data = raw && typeof raw === 'object' ? raw : {};
     const meta = data.meta && typeof data.meta === 'object' ? { ...data.meta } : { id, title: '未命名会议', status: 'stopped' };
     if (!meta.id) meta.id = id;
+    if (typeof data.has_summary === 'boolean') meta.has_summary = data.has_summary;
     const marks = Array.isArray(data.marks) ? data.marks.filter((item) => item && typeof item === 'object') : [];
     const baseFrames = Array.isArray(data.frames) ? data.frames.filter((item) => item && typeof item === 'object') : [];
     const aiFrames = data.frames_ai && Array.isArray(data.frames_ai.frames) ? data.frames_ai.frames : [];
@@ -2314,7 +2612,8 @@
     d.errorStatus = null;
     if (state.route.name !== 'detail' || state.route.id !== data.meta.id) return;
     const view = $('#detail-view');
-    if (!view || !wasLoaded || view.dataset.loading === 'true' || view.dataset.sessionId !== data.meta.id) {
+    const archivedChanged = Boolean(view && (view.dataset.archived === 'true') !== Boolean(data.meta.archived));
+    if (!view || !wasLoaded || view.dataset.loading === 'true' || view.dataset.sessionId !== data.meta.id || archivedChanged) {
       renderDetail();
     } else {
       renderDetailHeader();
@@ -2398,13 +2697,17 @@
       return;
     }
     const data = d.data;
-    const view = el('div', { class: 'detail-page', id: 'detail-view', dataset: { sessionId: data.meta.id } });
+    const archived = Boolean(data.meta.archived);
+    const view = el('div', { class: `detail-page${archived ? ' is-archived' : ''}`, id: 'detail-view', dataset: { sessionId: data.meta.id, archived: archived ? 'true' : 'false' } });
     view.appendChild(buildDetailHead(data.meta));
-    view.appendChild(buildDetailTabs(data));
+    if (archived) view.appendChild(buildArchivedSummary(data));
+    else view.appendChild(buildDetailTabs(data));
     root.appendChild(view);
     renderDetailHeader();
-    updateDetailAudio(data.meta);
-    renderDetailPanel();
+    if (!archived) {
+      updateDetailAudio(data.meta);
+      renderDetailPanel();
+    }
     if (options.preserveScroll) {
       // Background refreshes update in place; explicit re-renders can restore the reading position.
       window.requestAnimationFrame(() => { try { window.scrollTo(0, options.scrollY || 0); } catch (_) { /* ignore */ } });
@@ -2461,6 +2764,7 @@
 
   function buildDetailHead(meta) {
     const titleId = 'detail-title';
+    const archived = Boolean(meta && meta.archived);
     return el('section', { class: 'detail-head card', id: 'detail-head', attrs: { 'aria-labelledby': titleId } },
       el('div', { class: 'detail-top' },
         el('a', { class: 'back-link', href: '#/sessions' }, icon('arrow-left'), '返回历史会话'),
@@ -2468,7 +2772,7 @@
       ),
       el('div', { class: 'detail-title-row' },
         el('div', { class: 'detail-title-wrap' },
-          el('span', { class: 'kicker', text: 'SESSION DOSSIER / 会话档案' }),
+          el('span', { class: 'kicker', text: archived ? 'ARCHIVED SESSION / 已归档会话' : 'SESSION DOSSIER / 会话档案' }),
           el('h1', { class: 'detail-title', id: titleId, text: String(meta.title || '未命名会议') }),
         ),
         el('span', { id: 'detail-status' }),
@@ -2481,6 +2785,7 @@
 
   function detailProcessHint(meta) {
     if (!meta) return '';
+    if (meta.archived) return '这场会话已归档：仅保留智能纪要，其余原始素材已移入回收站。';
     if (meta.status === 'recording' || meta.status === 'paused') return '录制或暂停期间不能开始 AI 处理，请先回到主控台停止并保存。';
     if (processingOtherSession(meta.id)) return '另一场会话正在 AI 处理中，请等待它完成后再开始。';
     if (meta.status === 'processing') return 'AI 处理在后台进行中，只会调用你在「设置」里启用的服务商。可以离开本页，处理不会中断。';
@@ -2492,20 +2797,32 @@
     const d = state.detail;
     if (!d || !d.data) return;
     const meta = d.data.meta;
+    const archived = Boolean(meta.archived);
     const head = $('#detail-head');
-    if (head) head.dataset.status = String(meta.status || 'idle');
+    if (head) {
+      head.dataset.status = archived ? 'archived' : String(meta.status || 'idle');
+      head.dataset.archived = archived ? 'true' : 'false';
+    }
     const title = $('#detail-title');
     if (title) title.textContent = String(meta.title || '未命名会议');
     const status = $('#detail-status');
-    if (status) { clear(status); status.appendChild(statusPill(meta.status)); }
+    if (status) {
+      clear(status);
+      if (archived) {
+        status.appendChild(archivedBadge());
+        status.appendChild(el('span', { class: 'chip' }, '仅保留智能纪要'));
+      } else {
+        status.appendChild(statusPill(meta.status));
+      }
+    }
     renderDetailActions(meta);
     renderDetailMeta(meta);
     const hint = $('#detail-process-hint');
     if (hint) {
       clear(hint);
-      hint.appendChild(icon('info'));
+      hint.appendChild(icon(archived ? 'archive' : 'info'));
       hint.appendChild(document.createTextNode(detailProcessHint(meta)));
-      if (!state.apiState.config_ready && ['stopped', 'failed', 'interrupted', 'done'].includes(meta.status)) {
+      if (!archived && !state.apiState.config_ready && ['stopped', 'failed', 'interrupted', 'done'].includes(meta.status)) {
         hint.appendChild(document.createTextNode(' '));
         hint.appendChild(el('a', { href: '#/config', text: '前往设置 →' }));
       }
@@ -2513,7 +2830,7 @@
     const errorSlot = $('#detail-error-slot');
     if (errorSlot) {
       clear(errorSlot);
-      if (meta.error) errorSlot.appendChild(el('div', { class: 'callout callout-danger', attrs: { role: 'status' } }, icon('alert'), el('div', { class: 'callout-body' }, el('strong', { text: '会话提示' }), el('p', { text: String(meta.error) }))));
+      if (!archived && meta.error) errorSlot.appendChild(el('div', { class: 'callout callout-danger', attrs: { role: 'status' } }, icon('alert'), el('div', { class: 'callout-body' }, el('strong', { text: '会话提示' }), el('p', { text: String(meta.error) }))));
     }
   }
 
@@ -2521,8 +2838,20 @@
     const container = $('#detail-actions');
     if (!container) return;
     clear(container);
+    const archived = Boolean(meta.archived);
     const reports = state.detail && state.detail.data ? state.detail.data.reports || {} : {};
-    const busy = Boolean(state.actionBusy || state.processBusyId || state.deleteBusyId);
+    const busy = Boolean(state.actionBusy || state.processBusyId || state.deleteBusyId || state.archiveBusyId);
+    const deleteDisabled = !canDeleteSession(meta) || busy;
+    const deleteButton = el('button', {
+      class: 'btn btn-danger', type: 'button', id: 'detail-delete-btn', disabled: deleteDisabled,
+      attrs: { title: deleteDisabled ? (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') : (archived ? '永久删除这场已归档会话（不影响回收站）' : '永久删除这场会话') },
+      on: { click: () => confirmDeleteSession(meta) },
+    }, icon('trash'), state.deleteBusyId === meta.id ? '正在删除…' : '删除');
+    if (archived) {
+      container.appendChild(el('a', { class: 'btn btn-ghost', href: '#/sessions' }, icon('history'), '返回历史会话'));
+      container.appendChild(deleteButton);
+      return;
+    }
     container.appendChild(el('a', { class: 'btn btn-ghost', href: '#/sessions' }, icon('arrow-left'), '返回'));
     if (reports.html) {
       container.appendChild(el('a', { class: 'btn btn-ghost', href: reportUrl(meta.id), target: '_blank', rel: 'noopener', attrs: { title: '在新标签页打开 HTML 报告' } }, icon('file-text'), '打开报告'));
@@ -2535,12 +2864,13 @@
       attrs: { title: processDisabled ? (processDisabledReason(meta) || '当前不可开始处理') : '仅调用已配置的 AI 服务' },
       on: { click: () => handleProcessSession(meta.id) },
     }, state.processBusyId === meta.id ? el('span', { class: 'spinner spinner-light' }) : icon('sparkles'), processLabel));
-    const deleteDisabled = !canDeleteSession(meta) || busy;
+    const archiveDisabled = !canArchiveSession(meta) || busy;
     container.appendChild(el('button', {
-      class: 'btn btn-danger', type: 'button', id: 'detail-delete-btn', disabled: deleteDisabled,
-      attrs: { title: deleteDisabled ? (['recording', 'paused', 'processing'].includes(meta.status) ? '录制或处理中的会话不能删除，请先停止。' : '当前不能删除这场会话') : '永久删除这场会话' },
-      on: { click: () => confirmDeleteSession(meta) },
-    }, icon('trash'), state.deleteBusyId === meta.id ? '正在删除…' : '删除'));
+      class: 'btn btn-ghost', type: 'button', id: 'detail-archive-btn', disabled: archiveDisabled,
+      attrs: { title: archiveDisabled ? (archiveDisabledReason(meta) || '当前不可归档') : '归档：仅保留智能纪要，其余文件移入回收站' },
+      on: { click: () => confirmArchiveSession(meta) },
+    }, icon('archive'), state.archiveBusyId === meta.id ? '正在归档…' : '归档'));
+    container.appendChild(deleteButton);
   }
 
   function renderDetailMeta(meta) {
@@ -2552,6 +2882,20 @@
       el('span', { class: 'detail-meta-value' }, valueNode),
       sub ? el('span', { class: 'detail-meta-sub', text: sub }) : null,
     );
+    const idWrap = el('span', { class: 'detail-id-wrap' },
+      el('span', { class: 'mono detail-id', text: String(meta.id || '—') }),
+      el('button', {
+        class: 'copy-btn', type: 'button', attrs: { 'aria-label': '复制会话编号', title: '复制会话编号' },
+        on: { click: () => copyText(String(meta.id || ''), '会话编号已复制') },
+      }, icon('copy')),
+    );
+    if (meta.archived) {
+      grid.appendChild(item('归档时间', meta.archived_at ? formatDateTime(meta.archived_at) : '—', '仅保留智能纪要'));
+      grid.appendChild(item('开始时间', formatDateTime(meta.created_at), meta.updated_at ? `最近更新 ${formatDateTime(meta.updated_at)}` : ''));
+      grid.appendChild(item('时长', el('span', { class: 'mono', text: formatDuration(meta.duration_ms) }), '按录制墙钟时间'));
+      grid.appendChild(item('会话编号', idWrap, '仅保存在本机'));
+      return;
+    }
     grid.appendChild(item('开始时间', formatDateTime(meta.created_at), meta.updated_at ? `最近更新 ${formatDateTime(meta.updated_at)}` : ''));
     grid.appendChild(item('结束时间', meta.ended_at ? formatDateTime(meta.ended_at) : '尚未结束', meta.ended_at ? '' : (meta.status === 'recording' || meta.status === 'paused' ? '录制仍在进行' : '—')));
     grid.appendChild(item('时长', el('span', { class: 'mono', text: formatDuration(meta.duration_ms) }), '按录制墙钟时间'));
@@ -2565,13 +2909,6 @@
     } else {
       grid.appendChild(item('来源', '实时录制', '系统声 + 麦克风双轨'));
     }
-    const idWrap = el('span', { class: 'detail-id-wrap' },
-      el('span', { class: 'mono detail-id', text: String(meta.id || '—') }),
-      el('button', {
-        class: 'copy-btn', type: 'button', attrs: { 'aria-label': '复制会话编号', title: '复制会话编号' },
-        on: { click: () => copyText(String(meta.id || ''), '会话编号已复制') },
-      }, icon('copy')),
-    );
     grid.appendChild(item('会话编号', idWrap, '仅保存在本机'));
   }
 
@@ -2593,6 +2930,108 @@
     } catch (_) {
       toast('复制失败，请手动选择文本。', 'error');
     }
+  }
+
+  function archivedSummaryItems(value) {
+    if (Array.isArray(value)) return value;
+    if (value === null || value === undefined || value === '') return [];
+    return [value];
+  }
+
+  function archivedSummaryItemText(item, key) {
+    if (item === null || item === undefined) return '（无）';
+    if (typeof item === 'string') return item.trim() || '（无）';
+    if (typeof item === 'number' || typeof item === 'boolean') return String(item);
+    if (Array.isArray(item)) return item.map((value) => archivedSummaryItemText(value, key)).join('；');
+    if (typeof item === 'object') {
+      if (key === 'todos') {
+        const primary = [item.task, item.content, item.title, item.text, item.item].find((value) => typeof value === 'string' && value.trim());
+        if (primary) {
+          const suffixes = [];
+          const owner = item.owner !== undefined ? item.owner : item.assignee;
+          if (typeof owner === 'string' && owner.trim()) suffixes.push(`负责人：${owner.trim()}`);
+          const due = item.due !== undefined ? item.due : item.deadline;
+          if (typeof due === 'string' && due.trim()) suffixes.push(`截止：${due.trim()}`);
+          if (typeof item.status === 'string' && item.status.trim()) suffixes.push(`状态：${item.status.trim()}`);
+          const known = new Set(['task', 'content', 'title', 'text', 'item', 'owner', 'assignee', 'due', 'deadline', 'status']);
+          const extra = {};
+          for (const [field, value] of Object.entries(item)) {
+            if (!known.has(field) && value !== null && value !== undefined && value !== '') extra[field] = value;
+          }
+          let text = primary.trim() + (suffixes.length ? `（${suffixes.join('；')}）` : '');
+          if (Object.keys(extra).length) {
+            try { text += ` ${JSON.stringify(extra)}`; } catch (_) { /* 忽略无法序列化的附加字段 */ }
+          }
+          return text;
+        }
+      }
+      if (key === 'keyframes') {
+        const frameId = item.id !== undefined ? item.id : (item.frame_id !== undefined ? item.frame_id : item.frame);
+        const reason = item.reason !== undefined ? item.reason : (item.description !== undefined ? item.description : item.text);
+        if (frameId === null || frameId === undefined) {
+          if (typeof reason === 'string' && reason.trim()) return reason.trim();
+        } else if (typeof reason === 'string' && reason.trim()) {
+          return `帧 ${frameId}：${reason.trim()}`;
+        } else {
+          return `帧 ${frameId}`;
+        }
+      }
+      try { return JSON.stringify(item); } catch (_) { return String(item); }
+    }
+    return String(item);
+  }
+
+  function archivedSummaryHasContent(summary) {
+    if (!summary || typeof summary !== 'object') return false;
+    const conclusion = summary.conclusion;
+    if (typeof conclusion === 'string' && conclusion.trim()) return true;
+    if (conclusion && typeof conclusion === 'object' && Object.keys(conclusion).length) return true;
+    if (typeof conclusion === 'number' && Number.isFinite(conclusion)) return true;
+    return ARCHIVED_SUMMARY_SECTIONS.some(([key]) => archivedSummaryItems(summary[key]).length > 0);
+  }
+
+  function buildArchivedSummary(data) {
+    const summary = data.summary && typeof data.summary === 'object' && !Array.isArray(data.summary) ? data.summary : null;
+    const summaryMd = typeof data.summary_md === 'string' ? data.summary_md.trim() : '';
+    const useStructured = Boolean(summary && (archivedSummaryHasContent(summary) || !summaryMd));
+    const wrap = el('section', { class: 'archived-summary card panel-card', id: 'archived-summary', attrs: { 'aria-label': '智能纪要' } });
+    wrap.appendChild(el('div', { class: 'archived-summary-head' },
+      el('div', { class: 'archived-summary-heading' },
+        el('span', { class: 'kicker', text: 'ARCHIVED MINUTES / 归档纪要' }),
+        el('h2', { class: 'panel-title', text: '智能纪要' }),
+      ),
+      el('span', { class: 'archived-summary-note' }, icon('archive'), '仅保留智能纪要'),
+    ));
+    if (useStructured && summary) {
+      const conclusion = summary.conclusion === null || summary.conclusion === undefined
+        ? ''
+        : (typeof summary.conclusion === 'string' ? summary.conclusion.trim() : archivedSummaryItemText(summary.conclusion, 'conclusion'));
+      wrap.appendChild(el('section', { class: 'archived-section' },
+        el('h3', { class: 'archived-section-title', text: '结论' }),
+        el('p', { class: `summary-conclusion${conclusion ? '' : ' is-empty'}`, text: conclusion || '（无）' }),
+      ));
+      for (const [key, label] of ARCHIVED_SUMMARY_SECTIONS) {
+        const items = archivedSummaryItems(summary[key]);
+        wrap.appendChild(el('section', { class: 'archived-section', dataset: { section: key } },
+          el('h3', { class: 'archived-section-title' },
+            el('span', { text: label }),
+            el('span', { class: 'archived-section-count mono', text: String(items.length) }),
+          ),
+          items.length
+            ? el('ul', { class: 'archived-list' }, items.map((item, index) => el('li', { class: 'archived-item', dataset: { index: String(index) }, text: archivedSummaryItemText(item, key) })))
+            : el('p', { class: 'archived-empty', text: '（无）' }),
+        ));
+      }
+    } else if (summaryMd) {
+      wrap.appendChild(el('pre', { class: 'archived-markdown', text: summaryMd }));
+    } else {
+      wrap.appendChild(el('div', { class: 'empty-state compact' },
+        el('span', { class: 'empty-art' }, icon('file-text')),
+        el('div', { class: 'empty-title', text: '这场会话没有可读取的智能纪要' }),
+        el('div', { class: 'empty-text', text: '纪要文件可能已被清理，或尚未生成。' }),
+      ));
+    }
+    return wrap;
   }
 
   function buildDetailTabs(data) {
@@ -2710,6 +3149,11 @@
   function updateDetailAudio(meta) {
     const view = $('#detail-view');
     if (!view || !meta) return;
+    if (meta.archived) {
+      const archivedSlot = $('#detail-audio-slot');
+      if (archivedSlot) archivedSlot.remove();
+      return;
+    }
     const tracks = audioTrackList(meta);
     let slot = $('#detail-audio-slot');
     if (!tracks.length) {

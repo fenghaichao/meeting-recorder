@@ -24,23 +24,38 @@ class SessionNotFound(SessionError):
 
 class SessionStore:
     ACTIVE_STATUSES = {"recording", "paused", "processing"}
+    SUMMARY_KEEP_FILES = frozenset({"meta.json", "summary.json", "summary.md"})
+    SUMMARY_LIST_KEYS = ("topics", "decisions", "todos", "risks", "open_questions", "keyframes")
     _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
         self.sessions_dir = self.root / "sessions"
+        self.trash_dir = self.root / "trash"
         self.logs_dir = self.root / "logs"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.trash_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
     # ---------- 路径与原子写入 ----------
-    def session_dir(self, session_id: str) -> Path:
+    def _check_session_id(self, session_id: str) -> str:
         if not isinstance(session_id, str) or not self._ID_RE.match(session_id) or ".." in session_id:
             raise SessionError(f"非法会话 ID：{session_id!r}")
+        return session_id
+
+    def session_dir(self, session_id: str) -> Path:
+        self._check_session_id(session_id)
         candidate = (self.sessions_dir / session_id).resolve()
         if candidate.parent != self.sessions_dir:
             raise SessionError(f"会话路径越界：{session_id!r}")
+        return candidate
+
+    def trash_session_dir(self, session_id: str) -> Path:
+        self._check_session_id(session_id)
+        candidate = (self.trash_dir / session_id).resolve()
+        if candidate.parent != self.trash_dir:
+            raise SessionError(f"回收站路径越界：{session_id!r}")
         return candidate
 
     def _atomic_write_bytes(self, path: Path, data: bytes) -> None:
@@ -276,6 +291,203 @@ class SessionStore:
             raise SessionNotFound(f"会话不存在：{session_id}")
         with self._lock:
             shutil.rmtree(directory)
+
+    # ---------- 归档与回收站 ----------
+    @classmethod
+    def _summary_value_has_content(cls, value: Any) -> bool:
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, (list, tuple)):
+            return any(cls._summary_value_has_content(item) for item in value)
+        if isinstance(value, dict):
+            return any(cls._summary_value_has_content(item) for item in value.values())
+        return bool(value)
+
+    @classmethod
+    def _summary_data_has_content(cls, data: dict[str, Any]) -> bool:
+        if cls._summary_value_has_content(data.get("conclusion")):
+            return True
+        return any(cls._summary_value_has_content(data.get(key)) for key in cls.SUMMARY_LIST_KEYS)
+
+    def has_valid_summary(self, session_id: str) -> bool:
+        """是否存在可归档的智能纪要：summary.json 有有效内容，或 summary.md 非空。"""
+
+        try:
+            directory = self.session_dir(session_id)
+        except SessionError:
+            return False
+        if not directory.is_dir():
+            return False
+        summary_json = directory / "summary.json"
+        if summary_json.is_file():
+            try:
+                data = json.loads(summary_json.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and self._summary_data_has_content(data):
+                return True
+        summary_md = directory / "summary.md"
+        if summary_md.is_file():
+            try:
+                return bool(summary_md.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                return False
+        return False
+
+    def archive_block_reason(self, session_id: str, meta: dict[str, Any] | None = None) -> str | None:
+        if meta is None:
+            meta = self.read_meta(session_id)
+        if meta.get("archived"):
+            return "这场会话已经归档，不能重复归档。"
+        status = str(meta.get("status") or "")
+        if status in self.ACTIVE_STATUSES:
+            return "录制、暂停或处理中的会话不能归档，请等待结束后再试。"
+        if not self.has_valid_summary(session_id):
+            return "尚未生成智能纪要，不能归档；请先完成 AI 处理。"
+        return None
+
+    @staticmethod
+    def _trash_files(directory: Path) -> list[dict[str, Any]]:
+        files: list[dict[str, Any]] = []
+        manifest_path = directory / "manifest.json"
+        for path in sorted(directory.rglob("*"), key=lambda item: item.relative_to(directory).as_posix()):
+            if not path.is_file() or path == manifest_path:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            files.append({"path": path.relative_to(directory).as_posix(), "size": int(size)})
+        return files
+
+    @staticmethod
+    def _move_entry(source: Path, destination: Path) -> None:
+        shutil.move(str(source), str(destination))
+
+    def archive_session(self, session_id: str) -> dict[str, Any]:
+        """归档会话：仅保留 meta 与智能纪要，其余全部移入回收站；失败完整回滚。"""
+
+        directory = self.session_dir(session_id)
+        with self._lock:
+            meta = self.read_meta(session_id)
+            reason = self.archive_block_reason(session_id, meta)
+            if reason:
+                raise SessionError(reason)
+            target_root = self.trash_session_dir(session_id)
+            if target_root.exists():
+                raise SessionError(f"回收站中已存在会话 {session_id} 的归档记录，无法再次归档。")
+            entries = sorted(
+                [
+                    path
+                    for path in directory.iterdir()
+                    if not (path.is_file() and path.name in self.SUMMARY_KEEP_FILES)
+                ],
+                key=lambda path: path.name,
+            )
+            archived_at = iso_now()
+            title = str(meta.get("title") or "").strip() or session_id
+            moved: list[tuple[Path, Path]] = []
+            try:
+                self.trash_dir.mkdir(parents=True, exist_ok=True)
+                target_root.mkdir(parents=True, exist_ok=False)
+                for source in entries:
+                    relative = source.relative_to(directory)
+                    destination = target_root / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    moved.append((source, destination))
+                    self._move_entry(source, destination)
+                files = self._trash_files(target_root)
+                manifest = {
+                    "session_id": session_id,
+                    "title": title,
+                    "archived_at": archived_at,
+                    "file_count": len(files),
+                    "size_bytes": sum(item["size"] for item in files),
+                    "files": files,
+                }
+                self.write_json(target_root / "manifest.json", manifest)
+                updated_meta = dict(meta)
+                updated_meta["archived"] = True
+                updated_meta["archived_at"] = archived_at
+                return self.write_meta(session_id, updated_meta)
+            except Exception as exc:
+                rollback_errors: list[str] = []
+                for source, destination in reversed(moved):
+                    try:
+                        source.parent.mkdir(parents=True, exist_ok=True)
+                        if destination.exists():
+                            os.replace(destination, source)
+                    except Exception as rollback_exc:
+                        rollback_errors.append(f"{source.name}: {rollback_exc}")
+                try:
+                    if target_root.exists():
+                        shutil.rmtree(target_root)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"回收站清理: {rollback_exc}")
+                if rollback_errors:
+                    raise SessionError(
+                        f"归档失败且回滚不完整：{exc}；{'；'.join(rollback_errors)}"
+                    ) from exc
+                raise SessionError(f"归档失败，已恢复原状：{exc}") from exc
+
+    def list_trash(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        with self._lock:
+            if not self.trash_dir.is_dir():
+                return entries
+            for directory in self.trash_dir.iterdir():
+                if not directory.is_dir():
+                    continue
+                sid = directory.name
+                manifest = self.read_json(directory / "manifest.json", {})
+                if not isinstance(manifest, dict):
+                    manifest = {}
+                scanned_files = self._trash_files(directory)
+                manifest_files = manifest.get("files")
+                files = manifest_files if isinstance(manifest_files, list) else scanned_files
+                file_count = manifest.get("file_count")
+                if not isinstance(file_count, int) or isinstance(file_count, bool) or file_count < 0:
+                    file_count = len(scanned_files)
+                size_bytes = manifest.get("size_bytes")
+                if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
+                    size_bytes = sum(int(item.get("size") or 0) for item in scanned_files)
+                archived_at = manifest.get("archived_at")
+                if not isinstance(archived_at, str) or not archived_at.strip():
+                    try:
+                        archived_at = iso_from_epoch_ms(int(directory.stat().st_mtime * 1000))
+                    except OSError:
+                        archived_at = None
+                title = manifest.get("title")
+                if not isinstance(title, str) or not title.strip():
+                    title = sid
+                entries.append(
+                    {
+                        "session_id": str(manifest.get("session_id") or sid),
+                        "title": title,
+                        "archived_at": archived_at,
+                        "file_count": int(file_count),
+                        "size_bytes": int(size_bytes),
+                        "files": files,
+                    }
+                )
+        entries.sort(
+            key=lambda item: (str(item.get("archived_at") or ""), str(item.get("session_id") or "")),
+            reverse=True,
+        )
+        return entries
+
+    def clear_trash(self) -> int:
+        removed = 0
+        with self._lock:
+            if not self.trash_dir.is_dir():
+                return 0
+            for child in list(self.trash_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed += 1
+        return removed
 
     def session_size_bytes(self, session_id: str) -> int:
         directory = self.session_dir(session_id)

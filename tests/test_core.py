@@ -331,3 +331,236 @@ def test_config_diarize_mixed_forces_timeout_3600(tmp_path):
         assert direct.timeout_s == 3600.0
     finally:
         direct.close()
+
+
+ARCHIVE_FILES = {
+    "audio/sys.wav": b"RIFF-sys",
+    "audio/mic.wav": b"RIFF-mic",
+    "frames/0001_000001.jpg": b"jpeg-1",
+    "frames/nested/0002_000002.jpg": b"jpeg-2",
+    "cache/chunks/a.json": b'{"cached": true}',
+    "transcript.json": b'{"segments": []}',
+    "frames_ai.json": b'{"frames": []}',
+    "frames.jsonl": b'{"ts": 0, "id": "0001"}\n',
+    "marks.jsonl": b"",
+    "pipeline.json": b'{"status": "done"}',
+    "report.html": b"<html>report</html>",
+    "export.html": b"<html>export</html>",
+    "reports/report.docx": b"PK-fake-docx",
+}
+
+ARCHIVE_SUMMARY = {
+    "conclusion": "会议通过了本季度发布计划。",
+    "topics": [{"title": "发布范围", "summary": "先做本地版"}],
+    "decisions": ["周五完成联调"],
+    "todos": [{"task": "补齐测试", "owner": "小王", "due": "周四"}],
+    "risks": ["时间较紧"],
+    "open_questions": ["是否需要灰度发布？"],
+    "keyframes": [{"id": "0001", "reason": "架构图"}],
+}
+
+
+def _make_archivable_session(tmp_path, *, title="季度复盘", t0=1_700_000_000_000, summary_json=True, summary_md=True):
+    store = SessionStore(tmp_path)
+    meta = store.create_session(t0, title=title)
+    sid = meta["id"]
+    meta["status"] = "stopped"
+    store.write_meta(sid, meta)
+    directory = store.session_dir(sid)
+    for rel, content in ARCHIVE_FILES.items():
+        path = directory / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    if summary_json:
+        store.write_json(directory / "summary.json", ARCHIVE_SUMMARY)
+    if summary_md:
+        (directory / "summary.md").write_text("# 会议纪要\n\n## 结论\n\n通过\n", encoding="utf-8")
+    return store, sid
+
+
+def _tree_files(root):
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_session_archive_keeps_minutes_and_moves_everything_else_to_trash(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="季度复盘")
+    original_meta = store.read_meta(sid)
+
+    updated = store.archive_session(sid)
+
+    assert updated["archived"] is True
+    assert isinstance(updated["archived_at"], str) and updated["archived_at"]
+    assert updated["status"] == original_meta["status"] == "stopped"
+    persisted = store.read_meta(sid)
+    assert persisted["archived"] is True
+    assert persisted["archived_at"] == updated["archived_at"]
+    assert persisted["status"] == "stopped"
+
+    session_dir = store.session_dir(sid)
+    assert sorted(path.name for path in session_dir.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+    assert store.read_json(session_dir / "summary.json") == ARCHIVE_SUMMARY
+    assert (session_dir / "summary.md").read_text(encoding="utf-8").startswith("# 会议纪要")
+
+    trash_dir = store.trash_session_dir(sid)
+    for rel, content in ARCHIVE_FILES.items():
+        assert not (session_dir / rel).exists()
+        moved = trash_dir / rel
+        assert moved.is_file()
+        assert moved.read_bytes() == content
+    assert not (trash_dir / "summary.json").exists()
+    assert not (trash_dir / "summary.md").exists()
+    assert not (session_dir / "audio").exists()
+    assert not (session_dir / "frames").exists()
+    assert not (session_dir / "cache").exists()
+    assert not (session_dir / "reports").exists()
+
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["title"] == "季度复盘"
+    assert manifest["archived_at"] == updated["archived_at"]
+    assert manifest["file_count"] == len(ARCHIVE_FILES)
+    assert manifest["size_bytes"] == sum(len(content) for content in ARCHIVE_FILES.values())
+    assert sorted(item["path"] for item in manifest["files"]) == sorted(ARCHIVE_FILES)
+
+    with pytest.raises(SessionError):
+        store.archive_session(sid)
+    assert sorted(path.name for path in session_dir.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+
+
+def test_session_archive_accepts_markdown_only_summary(tmp_path):
+    store, sid = _make_archivable_session(tmp_path, title="仅 Markdown 纪要", summary_json=False)
+    updated = store.archive_session(sid)
+    assert updated["archived"] is True
+    assert updated["status"] == "stopped"
+    assert sorted(path.name for path in store.session_dir(sid).iterdir()) == ["meta.json", "summary.md"]
+    trash_dir = store.trash_session_dir(sid)
+    assert not (trash_dir / "summary.md").exists()
+    assert (trash_dir / "audio" / "sys.wav").is_file()
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["file_count"] == len(ARCHIVE_FILES)
+
+
+@pytest.mark.parametrize("status", ["recording", "paused", "processing"])
+def test_session_archive_rejects_active_status_without_changes(tmp_path, status):
+    store, sid = _make_archivable_session(tmp_path, title=f"活跃-{status}")
+    meta = store.read_meta(sid)
+    meta["status"] = status
+    store.write_meta(sid, meta)
+    session_dir = store.session_dir(sid)
+    before = _tree_files(session_dir)
+    with pytest.raises(SessionError):
+        store.archive_session(sid)
+    assert _tree_files(session_dir) == before
+    assert store.read_meta(sid)["status"] == status
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+
+def test_session_archive_rejects_missing_or_empty_summary_without_changes(tmp_path):
+    # 没有任何纪要文件
+    store, sid = _make_archivable_session(tmp_path / "none", title="没有纪要", summary_json=False, summary_md=False)
+    session_dir = store.session_dir(sid)
+    before = _tree_files(session_dir)
+    assert store.has_valid_summary(sid) is False
+    assert "智能纪要" in (store.archive_block_reason(sid) or "")
+    with pytest.raises(SessionError):
+        store.archive_session(sid)
+    assert _tree_files(session_dir) == before
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+    # summary.json 只有空内容且 summary.md 只有空白
+    store2, sid2 = _make_archivable_session(tmp_path / "empty", title="空纪要", summary_json=False, summary_md=False)
+    directory = store2.session_dir(sid2)
+    store2.write_json(directory / "summary.json", {"conclusion": "", "topics": [], "decisions": [], "todos": [], "risks": [], "open_questions": [], "keyframes": []})
+    (directory / "summary.md").write_text("   \n\t\n", encoding="utf-8")
+    before2 = _tree_files(directory)
+    assert store2.has_valid_summary(sid2) is False
+    with pytest.raises(SessionError):
+        store2.archive_session(sid2)
+    assert _tree_files(directory) == before2
+    assert not store2.read_meta(sid2).get("archived")
+    assert not store2.trash_session_dir(sid2).exists()
+
+
+def test_session_archive_rolls_back_when_move_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path, title="移动失败回滚")
+    session_dir = store.session_dir(sid)
+    before = _tree_files(session_dir)
+    original_move = SessionStore._move_entry
+    calls = {"count": 0}
+
+    def flaky_move(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟第二次移动失败")
+        return original_move(source, destination)
+
+    monkeypatch.setattr(SessionStore, "_move_entry", staticmethod(flaky_move))
+    with pytest.raises(SessionError):
+        store.archive_session(sid)
+
+    assert calls["count"] == 2
+    assert _tree_files(session_dir) == before
+    assert not store.read_meta(sid).get("archived")
+    assert "archived_at" not in store.read_meta(sid)
+    assert not store.trash_session_dir(sid).exists()
+    assert list(store.trash_dir.iterdir()) == []
+
+
+def test_session_archive_rolls_back_when_manifest_write_fails(tmp_path, monkeypatch):
+    store, sid = _make_archivable_session(tmp_path, title="清单失败回滚")
+    session_dir = store.session_dir(sid)
+    before = _tree_files(session_dir)
+    original_write_json = store.write_json
+
+    def flaky_write_json(path, data):
+        if path.name == "manifest.json":
+            raise OSError("模拟 manifest 写入失败")
+        return original_write_json(path, data)
+
+    monkeypatch.setattr(store, "write_json", flaky_write_json)
+    with pytest.raises(SessionError):
+        store.archive_session(sid)
+
+    assert _tree_files(session_dir) == before
+    assert not store.read_meta(sid).get("archived")
+    assert "archived_at" not in store.read_meta(sid)
+    assert not store.trash_session_dir(sid).exists()
+    assert list(store.trash_dir.iterdir()) == []
+
+
+def test_trash_list_groups_survive_session_delete_and_clear(tmp_path):
+    store = SessionStore(tmp_path)
+    _, sid1 = _make_archivable_session(tmp_path, title="第一场", t0=1_700_000_000_000)
+    store, sid2 = _make_archivable_session(tmp_path, title="第二场", t0=1_700_001_000_000)
+    assert store.archive_session(sid1)["archived"] is True
+    assert store.archive_session(sid2)["archived"] is True
+
+    entries = store.list_trash()
+    assert len(entries) == 2
+    by_id = {entry["session_id"]: entry for entry in entries}
+    expected_size = sum(len(content) for content in ARCHIVE_FILES.values())
+    for sid, title in ((sid1, "第一场"), (sid2, "第二场")):
+        entry = by_id[sid]
+        assert entry["title"] == title
+        assert entry["archived_at"]
+        assert entry["file_count"] == len(ARCHIVE_FILES)
+        assert entry["size_bytes"] == expected_size
+        assert len(entry["files"]) == len(ARCHIVE_FILES)
+
+    store.delete_session(sid1)
+    entries = store.list_trash()
+    assert len(entries) == 2
+    assert {entry["session_id"] for entry in entries} == {sid1, sid2}
+
+    assert store.clear_trash() == 2
+    assert list(store.trash_dir.iterdir()) == []
+    assert store.list_trash() == []
+    assert store.clear_trash() == 0
+    assert store.read_meta(sid2)["archived"] is True
+    assert (store.session_dir(sid2) / "summary.json").is_file()

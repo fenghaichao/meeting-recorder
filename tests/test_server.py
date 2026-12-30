@@ -557,3 +557,260 @@ def test_update_api_reports_status_and_runs_check(app_env):
     cached = client.get("/api/update").json()
     assert cached["update_available"] is True
     assert cached["checking"] is False
+
+
+ARCHIVE_SUMMARY = {
+    "conclusion": "会议通过了本季度发布计划。",
+    "topics": [{"title": "发布范围", "summary": "先做本地版"}],
+    "decisions": ["周五完成联调"],
+    "todos": [{"task": "补齐测试", "owner": "小王", "due": "周四"}],
+    "risks": ["时间较紧"],
+    "open_questions": ["是否需要灰度发布？"],
+    "keyframes": [{"id": "0001", "reason": "架构图"}],
+}
+
+
+def _tree_files(root):
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _write_archive_materials(directory, *, summary_json=True, summary_md=True):
+    files = {
+        "audio/sys.wav": b"RIFF-sys",
+        "frames/0001_000001.jpg": b"jpeg-1",
+        "cache/nested/a.json": b'{"cached": true}',
+        "transcript.json": json.dumps({"segments": [{"start_ms": 0, "end_ms": 100, "text": "你好", "speaker": "me"}]}, ensure_ascii=False).encode("utf-8"),
+        "frames_ai.json": b'{"frames": []}',
+        "frames.jsonl": b'{"ts": 0, "id": "0001"}\n',
+        "marks.jsonl": b"",
+        "pipeline.json": b'{"status": "done"}',
+        "report.html": b"<html>report</html>",
+        "export.html": b"<html>export</html>",
+    }
+    for rel, content in files.items():
+        path = directory / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    if summary_json:
+        (directory / "summary.json").write_text(json.dumps(ARCHIVE_SUMMARY, ensure_ascii=False), encoding="utf-8")
+    if summary_md:
+        (directory / "summary.md").write_text("# 会议纪要\n\n## 结论\n\n通过\n", encoding="utf-8")
+    return files
+
+
+def _prepare_archivable(client, service, store, *, title, summary_json=True, summary_md=True):
+    started = client.post("/api/record/start", json={"title": title})
+    assert started.status_code == 200
+    sid = started.json()["id"]
+    service.stop_recording()
+    directory = store.session_dir(sid)
+    _write_archive_materials(directory, summary_json=summary_json, summary_md=summary_md)
+    return sid, directory
+
+
+def test_archive_api_success_detail_and_delete_semantics(app_env):
+    client, service, store, *_ = app_env
+    sid, directory = _prepare_archivable(client, service, store, title="归档会议")
+    before_meta = store.read_meta(sid)
+    listed = {item["id"]: item for item in client.get("/api/sessions").json()["sessions"]}
+    assert listed[sid]["has_summary"] is True
+    assert not listed[sid].get("archived")
+
+    response = client.post(f"/api/sessions/{sid}/archive")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    session = body["session"]
+    assert session["id"] == sid
+    assert session["archived"] is True
+    assert session["archived_at"]
+    assert session["status"] == before_meta["status"] == "stopped"
+    assert store.read_meta(sid)["archived"] is True
+    assert sorted(path.name for path in directory.iterdir()) == ["meta.json", "summary.json", "summary.md"]
+
+    trash_dir = store.trash_session_dir(sid)
+    assert (trash_dir / "audio" / "sys.wav").read_bytes() == b"RIFF-sys"
+    assert (trash_dir / "frames" / "0001_000001.jpg").read_bytes() == b"jpeg-1"
+    assert (trash_dir / "cache" / "nested" / "a.json").is_file()
+    assert (trash_dir / "report.html").is_file()
+    manifest = json.loads((trash_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["session_id"] == sid
+    assert manifest["title"] == "归档会议"
+    assert manifest["archived_at"] == session["archived_at"]
+    assert manifest["file_count"] == 10
+    assert manifest["size_bytes"] == sum(item["size"] for item in manifest["files"])
+
+    sessions = client.get("/api/sessions").json()["sessions"]
+    archived_entry = next(item for item in sessions if item["id"] == sid)
+    assert archived_entry["archived"] is True
+    assert archived_entry["archived_at"] == session["archived_at"]
+    assert archived_entry["has_summary"] is True
+
+    detail = client.get(f"/api/sessions/{sid}")
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["meta"]["archived"] is True
+    assert payload["meta"]["status"] == "stopped"
+    assert payload["summary"] == ARCHIVE_SUMMARY
+    assert payload["summary_md"].startswith("# 会议纪要")
+    assert payload["reports"] == {"html": False, "export_html": False, "md": False, "docx": False, "pdf": False}
+    assert payload["frames"] == []
+    assert payload["marks"] == []
+    assert payload["pipeline"] == {}
+    assert payload["transcript"] is None
+    assert payload["frames_ai"] is None
+
+    assert client.get(f"/api/sessions/{sid}/report").status_code == 404
+    assert client.get(f"/api/sessions/{sid}/export?format=md").status_code == 404
+    assert client.get(f"/api/sessions/{sid}/audio/sys.wav").status_code == 404
+    assert client.get(f"/api/sessions/{sid}/frames/0001_000001.jpg").status_code == 404
+    assert client.post(f"/api/sessions/{sid}/archive").status_code == 409
+    assert client.post(f"/api/sessions/{sid}/process").status_code == 409
+
+    deleted = client.delete(f"/api/sessions/{sid}")
+    assert deleted.status_code == 200 and deleted.json() == {"ok": True}
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    entries = client.get("/api/trash").json()["entries"]
+    assert len(entries) == 1
+    assert entries[0]["session_id"] == sid
+    assert entries[0]["title"] == "归档会议"
+    assert entries[0]["archived_at"] == session["archived_at"]
+
+
+def test_archive_api_accepts_markdown_only_summary_and_detail_falls_back(app_env):
+    client, service, store, *_ = app_env
+    sid, _ = _prepare_archivable(client, service, store, title="Markdown 纪要", summary_json=False)
+    response = client.post(f"/api/sessions/{sid}/archive")
+    assert response.status_code == 200
+    assert response.json()["session"]["archived"] is True
+    detail = client.get(f"/api/sessions/{sid}")
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["summary"] is None
+    assert payload["summary_md"].startswith("# 会议纪要")
+    assert payload["has_summary"] is True
+    assert payload["reports"] == {"html": False, "export_html": False, "md": False, "docx": False, "pdf": False}
+
+
+def test_archive_api_rejects_active_processing_and_no_summary(app_env):
+    client, service, store, config, clocks, bus = app_env
+    started = client.post("/api/record/start", json={"title": "进行中的会议"})
+    sid = started.json()["id"]
+    directory = store.session_dir(sid)
+    _write_archive_materials(directory)
+    before = _tree_files(directory)
+    response = client.post(f"/api/sessions/{sid}/archive")
+    assert response.status_code == 409
+    assert "不能归档" in response.json()["detail"]
+    assert _tree_files(directory) == before
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+    assert client.post("/api/record/pause").status_code == 200
+    before = _tree_files(directory)
+    paused = client.post(f"/api/sessions/{sid}/archive")
+    assert paused.status_code == 409
+    assert _tree_files(directory) == before
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+    service.stop_recording()
+    meta = store.read_meta(sid)
+    meta["status"] = "processing"
+    store.write_meta(sid, meta)
+    before = _tree_files(directory)
+    processing = client.post(f"/api/sessions/{sid}/archive")
+    assert processing.status_code == 409
+    assert _tree_files(directory) == before
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+    meta = store.read_meta(sid)
+    meta["status"] = "stopped"
+    store.write_meta(sid, meta)
+    (directory / "summary.json").unlink()
+    (directory / "summary.md").unlink()
+    before_missing = _tree_files(directory)
+    missing_summary = client.post(f"/api/sessions/{sid}/archive")
+    assert missing_summary.status_code == 409
+    assert "智能纪要" in missing_summary.json()["detail"]
+    assert _tree_files(directory) == before_missing
+    assert not store.read_meta(sid).get("archived")
+    assert not store.trash_session_dir(sid).exists()
+
+    assert client.post("/api/sessions/no-such-session/archive").status_code == 404
+
+
+def test_trash_api_list_fields_clear_idempotent_and_sessions_untouched(app_env):
+    client, service, store, *_ = app_env
+    sid1, _ = _prepare_archivable(client, service, store, title="第一场归档")
+    sid2, _ = _prepare_archivable(client, service, store, title="第二场归档")
+    for sid in (sid1, sid2):
+        assert client.post(f"/api/sessions/{sid}/archive").status_code == 200
+
+    listed = client.get("/api/trash")
+    assert listed.status_code == 200
+    entries = listed.json()["entries"]
+    assert len(entries) == 2
+    by_id = {entry["session_id"]: entry for entry in entries}
+    for sid, title in ((sid1, "第一场归档"), (sid2, "第二场归档")):
+        entry = by_id[sid]
+        assert entry["title"] == title
+        assert isinstance(entry["archived_at"], str) and entry["archived_at"]
+        assert isinstance(entry["file_count"], int) and entry["file_count"] == 10
+        assert isinstance(entry["size_bytes"], int) and entry["size_bytes"] > 0
+        manifest = json.loads((store.trash_session_dir(sid) / "manifest.json").read_text(encoding="utf-8"))
+        assert entry["file_count"] == manifest["file_count"] == len(manifest["files"])
+        assert entry["size_bytes"] == manifest["size_bytes"] == sum(item["size"] for item in manifest["files"])
+
+    assert client.delete(f"/api/sessions/{sid1}").status_code == 200
+    after_delete = client.get("/api/trash").json()["entries"]
+    assert {entry["session_id"] for entry in after_delete} == {sid1, sid2}
+
+    cleared = client.delete("/api/trash")
+    assert cleared.status_code == 200
+    body = cleared.json()
+    assert body["ok"] is True
+    assert body["removed"] == 2
+    assert list(store.trash_dir.iterdir()) == []
+    assert client.get(f"/api/sessions/{sid1}").status_code == 404
+    survivor = client.get(f"/api/sessions/{sid2}")
+    assert survivor.status_code == 200
+    assert survivor.json()["meta"]["archived"] is True
+    assert survivor.json()["summary"] == ARCHIVE_SUMMARY
+    assert (store.session_dir(sid2) / "summary.md").is_file()
+
+    again = client.delete("/api/trash")
+    assert again.status_code == 200
+    assert again.json() == {"ok": True, "removed": 0}
+    assert client.get("/api/trash").json() == {"entries": []}
+
+
+def test_frontend_archive_and_trash_structure():
+    static = Path(__file__).resolve().parents[1] / "mrec" / "web" / "static"
+    index = (static / "index.html").read_text(encoding="utf-8")
+    app = (static / "app.js").read_text(encoding="utf-8")
+    assert index.index('data-route="history"') < index.index('data-route="trash"') < index.index('data-route="config"')
+    assert 'href="#/trash"' in index
+    assert "回收站" in index and ">04<" in index
+    for needle in (
+        "function canArchiveSession",
+        "function confirmArchiveSession",
+        "function confirmClearTrash",
+        "function renderTrash",
+        "trash: '回收站'",
+        "`/api/sessions/${encodeURIComponent(meta.id)}/archive`",
+        "apiDelete('/api/trash')",
+        "apiGet('/api/trash')",
+        "已归档",
+        "仅保留智能纪要",
+        "清空回收站",
+    ):
+        assert needle in app, needle
+    segment = app[app.index("function renderHistoryList"):app.index("function refreshActionViews")]
+    actions = segment[segment.index("class: 'session-row-actions'"):]
+    assert actions.index("'打开'") < actions.index("'报告'") < actions.index("processLabel") < actions.index("归档中…") < actions.index("删除中…")

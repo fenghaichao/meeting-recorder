@@ -10,7 +10,7 @@ from typing import Any, Callable
 from ..core.clock import PausableSessionClock, epoch_ms_now, iso_now
 from ..core.config import ConfigManager
 from ..core.events import EventBus
-from ..core.session import SessionStore
+from ..core.session import SessionError, SessionNotFound, SessionStore
 from .audio import AudioTrackRecorder
 from .hotkey import HotkeyWorker
 from .keyframe import KeyframeConfig
@@ -110,11 +110,22 @@ class RecorderService:
         self.bus.publish("state", payload)
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        return self.store.list_sessions()
+        sessions = self.store.list_sessions()
+        for meta in sessions:
+            sid = str(meta.get("id") or "")
+            meta["has_summary"] = self.store.has_valid_summary(sid) if sid else False
+        return sessions
 
     def get_session_detail(self, session_id: str) -> dict[str, Any]:
         meta = self.store.read_meta(session_id)
         directory = self.store.session_dir(session_id)
+        summary_md = None
+        summary_md_path = directory / "summary.md"
+        if summary_md_path.is_file():
+            try:
+                summary_md = summary_md_path.read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                summary_md = None
         reports = {
             "html": (directory / "report.html").exists(),
             "export_html": (directory / "export.html").exists(),
@@ -130,6 +141,8 @@ class RecorderService:
             "transcript": self.store.read_json(directory / "transcript.json"),
             "frames_ai": self.store.read_json(directory / "frames_ai.json"),
             "summary": self.store.read_json(directory / "summary.json"),
+            "summary_md": summary_md,
+            "has_summary": self.store.has_valid_summary(session_id),
             "reports": reports,
         }
 
@@ -437,6 +450,38 @@ class RecorderService:
                 self._last_session_id = None
             self._publish_state()
 
+    # ---------- 归档与回收站 ----------
+    def archive_session(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            if self._active is not None and self._active.sid == session_id:
+                raise ServiceError("录制或暂停中的会话不能归档，请先停止并保存。")
+            if self._processing_id == session_id:
+                raise ServiceError("会后处理中的会话不能归档，请等待处理完成。")
+            try:
+                meta = self.store.read_meta(session_id)
+                reason = self.store.archive_block_reason(session_id, meta)
+            except SessionNotFound:
+                raise
+            except SessionError as exc:
+                raise ServiceError(str(exc)) from exc
+            if reason:
+                raise ServiceError(reason)
+            try:
+                updated = self.store.archive_session(session_id)
+            except SessionNotFound:
+                raise
+            except SessionError as exc:
+                raise ServiceError(str(exc)) from exc
+            self._publish_state()
+            return updated
+
+    def list_trash(self) -> list[dict[str, Any]]:
+        return self.store.list_trash()
+
+    def clear_trash(self) -> int:
+        with self._lock:
+            return self.store.clear_trash()
+
     # ---------- 会后处理 ----------
     def start_processing(self, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -445,6 +490,8 @@ class RecorderService:
             if self._processing_id is not None:
                 raise ServiceError("已有会后处理任务在运行，请等待完成后再试。")
             meta = self.store.read_meta(session_id)
+            if meta.get("archived"):
+                raise ServiceError("已归档的会话仅保留智能纪要，不能重新进行 AI 处理。")
             if meta.get("status") in {"recording", "paused", "processing"}:
                 raise ServiceError("当前会话状态不允许开始处理。")
             meta["status"] = "processing"

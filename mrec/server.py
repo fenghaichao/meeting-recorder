@@ -189,6 +189,18 @@ def create_app(
         service.delete_session(session_id)
         return {"ok": True}
 
+    @app.post("/api/sessions/{session_id}/archive")
+    def api_archive_session(session_id: str) -> dict[str, Any]:
+        return {"ok": True, "session": service.archive_session(session_id)}
+
+    @app.get("/api/trash")
+    def api_trash() -> dict[str, Any]:
+        return {"entries": service.list_trash()}
+
+    @app.delete("/api/trash")
+    def api_clear_trash() -> dict[str, Any]:
+        return {"ok": True, "removed": service.clear_trash()}
+
     @app.post("/api/sessions/{session_id}/process")
     def api_process(session_id: str) -> dict[str, Any]:
         return service.start_processing(session_id)
