@@ -40,6 +40,7 @@ _STAGE_ORDER = ("prepare", "audio", "asr", "ocr", "vision", "summary", "report",
 _REQUIRED_ROLE_FIELDS = ("base_url", "api_key", "model")
 _SAFE_FRAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SPK_SPEAKER_RE = re.compile(r"spk(\d+)", re.IGNORECASE)
+MAX_OCR_ITEMS = 2000
 
 
 def _resolve_tracks(meta_audio: Any) -> list[tuple[str, str]]:
@@ -131,17 +132,80 @@ def _image_mime(path: Path) -> str:
     }.get(path.suffix.lower(), "image/jpeg")
 
 
-def _parse_ocr_text(raw_text: str) -> str:
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _clean_ocr_size(raw: Any) -> list[Any] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    cleaned: list[Any] = []
+    for value in raw:
+        number = _finite_float(value)
+        if number is None or number <= 0:
+            return None
+        cleaned.append(value if isinstance(value, int) else number)
+    return cleaned
+
+
+def _clean_ocr_items(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        if len(items) >= MAX_OCR_ITEMS:
+            break
+        if not isinstance(entry, Mapping):
+            continue
+        text = entry.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        box = entry.get("box")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        coords: list[float] = []
+        for value in box:
+            number = _finite_float(value)
+            if number is None:
+                coords = []
+                break
+            coords.append(number)
+        if len(coords) != 4:
+            continue
+        x, y, w, h = coords
+        if x < 0 or y < 0 or w <= 0 or h <= 0:
+            continue
+        item: dict[str, Any] = {"text": text.strip(), "box": coords}
+        score = _finite_float(entry.get("score"))
+        if score is not None:
+            item["score"] = score
+        items.append(item)
+    return items
+
+
+def _parse_ocr_result(raw_text: str) -> tuple[str, list[dict[str, Any]], list[Any] | None]:
+    """解析 OCR 响应：兼容旧格式 ``{text}``/纯文本，并提取可选的坐标 items 与 size。"""
     if not isinstance(raw_text, str):
-        return ""
+        return "", [], None
     try:
         data = extract_json_object(raw_text)
     except ValueError:
-        return raw_text.strip()
+        return raw_text.strip(), [], None
+    if not isinstance(data, Mapping):
+        return raw_text.strip(), [], None
     value = data.get("text")
-    if isinstance(value, str):
-        return value.strip()
-    return raw_text.strip()
+    text = value.strip() if isinstance(value, str) else raw_text.strip()
+    size = _clean_ocr_size(data.get("size"))
+    if size is None:
+        return text, [], None
+    return text, _clean_ocr_items(data.get("items")), size
+
+
+def _parse_ocr_text(raw_text: str) -> str:
+    return _parse_ocr_result(raw_text)[0]
 
 
 def _parse_vlm_description(raw_text: str) -> str:
@@ -746,6 +810,8 @@ class Pipeline:
                     )
                     if cached.get("ocr_key") == ocr_key and isinstance(cached.get("ocr_text"), str):
                         ocr_text = cached["ocr_text"]
+                        ocr_size = _clean_ocr_size(cached.get("ocr_size"))
+                        ocr_items = _clean_ocr_items(cached.get("ocr_items")) if ocr_size is not None else []
                     else:
                         messages = build_ocr_messages(image_data_url or "")
                         response = _call_with_supported_kwargs(ocr_client.chat, messages)
@@ -754,9 +820,9 @@ class Pipeline:
                                 f"OCR 响应格式异常（帧 {frame_id}）：缺少 text 字段",
                                 retryable=False,
                             )
-                        ocr_text = _parse_ocr_text(response["text"])
+                        ocr_text, ocr_items, ocr_size = _parse_ocr_result(response["text"])
                 else:
-                    ocr_text = ""
+                    ocr_text, ocr_items, ocr_size = "", [], None
                 frame_type = classify_frame(ocr_text, image_size)
 
                 need_vlm = bool(
@@ -791,6 +857,8 @@ class Pipeline:
                     "source": source,
                     "reasons": reasons,
                     "ocr_text": ocr_text,
+                    "ocr_items": ocr_items,
+                    "ocr_size": ocr_size,
                     "vlm_description": vlm_description,
                     "frame_type": frame_type,
                 }
@@ -803,6 +871,8 @@ class Pipeline:
                     "ocr_key": ocr_key,
                     "vlm_key": vlm_key,
                     "ocr_text": ocr_text,
+                    "ocr_items": ocr_items,
+                    "ocr_size": ocr_size,
                     "vlm_description": vlm_description,
                     "frame_type": frame_type,
                 }

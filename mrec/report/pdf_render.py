@@ -8,6 +8,7 @@ import re
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from .layout import layout_text_lines
 from .model import (
     EMPTY_SUMMARY_NOTE,
     Frame,
@@ -519,6 +520,14 @@ def render_pdf(document: ReportDocument, config: dict[str, Any] | None = None) -
             ocr_label = ParagraphStyle("MRecOcrLabel", parent=styles["frame_label"], textColor=GOLD)
             result.append(Paragraph("OCR", ocr_label))
             result.append(Paragraph(_esc(frame.ocr_text).replace("\n", "<br/>"), styles["frame_text"]))
+        if frame.ocr_items and frame.ocr_size:
+            layout_lines = layout_text_lines(frame.ocr_items)
+            if layout_lines:
+                layout_label = ParagraphStyle("MRecOcrLayoutLabel", parent=styles["frame_label"], textColor=GOLD)
+                result.append(Paragraph("文字版式", layout_label))
+                for layout_line in layout_lines:
+                    escaped_line = _esc(layout_line).replace("  ", "&nbsp;&nbsp;")
+                    result.append(Paragraph(escaped_line, styles["frame_text"]))
         if frame.vlm_description:
             vlm_label = ParagraphStyle("MRecVlmLabel", parent=styles["frame_label"], textColor=TEAL)
             result.append(Paragraph("画面描述", vlm_label))

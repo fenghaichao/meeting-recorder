@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-OCR_PROMPT_VERSION = "ocr-v1"
+OCR_PROMPT_VERSION = "ocr-v2"
 VISION_PROMPT_VERSION = "vision-v1"
 SUMMARY_PROMPT_VERSION = "summary-v1"
 

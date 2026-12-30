@@ -164,6 +164,44 @@ def _frame_caption_text(frame: Frame) -> str:
     return " · ".join(bit for bit in bits if bit)
 
 
+def _fmt_dim(value: float) -> str:
+    return f"{float(value):.3f}".rstrip("0").rstrip(".")
+
+
+def _render_ocr_layout(frame: Frame) -> str:
+    """按原图坐标渲染文字画布；无有效 items/size 时返回空字符串。"""
+    size = frame.ocr_size
+    if not frame.ocr_items or size is None or size[0] <= 0 or size[1] <= 0:
+        return ""
+    width, height = float(size[0]), float(size[1])
+    blocks: list[str] = []
+    for block in frame.ocr_items:
+        left = block.x / width * 100.0
+        top = block.y / height * 100.0
+        width_pct = block.w / width * 100.0
+        height_pct = block.h / height * 100.0
+        # 文字块高度按画布宽度换算为 cqw，随容器宽度等比缩放。
+        font_cqw = 0.78 * (block.h / width) * 100.0
+        text = block.text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+        blocks.append(
+            '<span class="ocr-block searchable" '
+            f'style="left:{left:.3f}%;top:{top:.3f}%;width:{width_pct:.3f}%;height:{height_pct:.3f}%;'
+            f'font-size:10px;font-size:max(8px,{font_cqw:.3f}cqw)" '
+            f'title="{esc(block.text)}">{esc(text)}</span>'
+        )
+    body = "\n".join(f"    {line}" for line in blocks)
+    return (
+        '<details class="ocr-layout" open>\n'
+        '  <summary class="ocr-layout-head"><span>按原图布局</span>'
+        f'<span class="ocr-layout-meta">{len(frame.ocr_items)} 个文字块</span></summary>\n'
+        '  <div class="ocr-layout-canvas" role="group" aria-label="按原图布局的 OCR 文字" '
+        f'style="aspect-ratio:{_fmt_dim(width)} / {_fmt_dim(height)};">\n'
+        f"{body}\n"
+        "  </div>\n"
+        "</details>"
+    )
+
+
 def _render_frame_card(frame: Frame, inline_images: bool) -> str:
     caption = _frame_caption_text(frame)
     src = _image_src(frame, inline_images)
@@ -212,9 +250,12 @@ def _render_frame_card(frame: Frame, inline_images: bool) -> str:
         )
 
     classes = "frame-card is-manual" if frame.is_manual else "frame-card"
+    layout_html = _render_ocr_layout(frame)
+    layout_line = f"  {layout_html}\n" if layout_html else ""
     return (
         f'<figure class="{classes}" id="{frame.dom_id}" data-ts="{frame.ts}" data-frame-id="{esc(frame.id)}">\n'
         f"  {media}\n"
+        f"{layout_line}"
         f'  <figcaption class="frame-caption"><span class="frame-time">{esc(format_duration(frame.ts))}</span>'
         f'{"".join(badges)}</figcaption>\n'
         f"  {reasons_html}\n"
@@ -563,6 +604,8 @@ def _report_data(document: ReportDocument) -> dict[str, Any]:
 def render_report_html(document: ReportDocument, *, inline_images: bool = False) -> str:
     """生成完整离线 HTML；inline_images=True 时输出单文件导出 HTML。"""
     title = esc(document.title)
+    has_layout = any(frame.ocr_items and frame.ocr_size for frame in document.frames)
+    style = CSS + LAYOUT_CSS if has_layout else CSS
     body: list[str] = [
         _render_masthead(document),
         _render_toolbar(),
@@ -584,7 +627,7 @@ def render_report_html(document: ReportDocument, *, inline_images: bool = False)
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
             f"<title>{title} · 会议报告</title>",
             "<style>",
-            CSS,
+            style,
             "</style>",
             "</head>",
             "<body>",
@@ -1079,6 +1122,45 @@ mark.hl { padding: 0 1px; border-radius: 2px; background: #ffe08a; color: #2a221
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+"""
+
+LAYOUT_CSS = r"""
+/* ---------- 按原图布局的 OCR 文字画布 ---------- */
+.ocr-layout {
+  margin-top: 9px; background: var(--card);
+  border: 1px solid var(--line-soft); border-radius: 8px; overflow: hidden;
+}
+.ocr-layout > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px;
+  padding: 7px 11px; font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
+  color: var(--muted); user-select: none; -webkit-user-select: none;
+}
+.ocr-layout > summary::-webkit-details-marker { display: none; }
+.ocr-layout > summary::marker { content: ""; }
+.ocr-layout > summary:hover { background: rgba(233, 225, 210, .32); }
+.ocr-layout-head::before {
+  content: ""; flex: none; width: 6px; height: 6px;
+  border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg); transition: transform .2s ease;
+}
+.ocr-layout[open] > .ocr-layout-head::before { transform: rotate(45deg); }
+.ocr-layout-meta {
+  margin-left: auto; font-size: 10px; font-weight: 500; letter-spacing: 0; color: var(--muted);
+}
+.ocr-layout-canvas {
+  position: relative; width: 100%; container-type: inline-size;
+  background: var(--card); border-top: 1px dashed var(--line-soft); overflow: hidden;
+}
+.ocr-block {
+  position: absolute; display: flex; align-items: center;
+  overflow: hidden; white-space: nowrap; line-height: 1;
+  color: var(--ink); font-family: var(--sans); font-size: 10px;
+  letter-spacing: -.01em;
+}
+.ocr-block mark.hl { background: #f2d38f; color: #1f1a10; }
+@media print {
+  .ocr-layout { break-inside: avoid; page-break-inside: avoid; }
 }
 """
 

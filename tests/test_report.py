@@ -567,3 +567,245 @@ def test_diarized_segments_render_in_all_formats(tmp_path: Path) -> None:
         from mrec.report.pdf_render import render_pdf
 
         assert render_pdf(document).startswith(b"%PDF-")
+
+
+# ---------------------------------------------------------------------------
+# OCR 坐标布局
+# ---------------------------------------------------------------------------
+
+
+def _write_layout_fixture(store: SessionStore, session_id: str, directory: Path) -> None:
+    _finish_meta(store, session_id)
+    _make_image(directory / "frames" / "layout.jpg", (238, 238, 238))
+    store.write_json(
+        directory / "frames_ai.json",
+        {
+            "frames": [
+                {
+                    "id": "layout",
+                    "ts": 4000,
+                    "file": "frames/layout.jpg",
+                    "source": "ai",
+                    "reasons": ["坐标帧"],
+                    "ocr_text": "A1  A2\nB1  B2",
+                    "vlm_description": "带坐标的幻灯片",
+                    "frame_type": "slide",
+                    "ocr_size": [1920, 1080],
+                    "ocr_items": [
+                        {"text": "B2", "box": [960, 540, 192, 54], "score": 0.91},
+                        {"text": "A1", "box": [192, 108, 480, 108], "score": 0.95},
+                        {"text": "坏块", "box": [10, 10, 0, 20], "score": 0.5},
+                        {"text": "B1", "box": [96, 540, 384, 54], "score": 0.93},
+                        {"text": "A2", "box": [960, 104, 192, 108], "score": 0.9},
+                    ],
+                },
+                {
+                    "id": "old-frame",
+                    "ts": 12000,
+                    "file": "frames/layout.jpg",
+                    "source": "ai",
+                    "reasons": ["旧格式帧"],
+                    "ocr_text": "旧帧只有文字",
+                    "ocr_items": [{"text": "无效尺寸块", "box": [10, 10, 100, 20], "score": 0.9}],
+                    "ocr_size": [0, 1080],
+                },
+            ]
+        },
+    )
+    store.write_json(
+        directory / "summary.json",
+        {
+            "overview": "验证 OCR 坐标布局。",
+            "conclusion": "布局画布可用。",
+            "keyframes": [{"id": "layout", "reason": "坐标帧"}],
+        },
+    )
+
+
+def test_layout_cluster_orders_visual_rows_and_columns() -> None:
+    from mrec.report.layout import cluster_ocr_lines, layout_text_lines
+    from mrec.report.model import OcrBlock
+
+    blocks = [
+        OcrBlock(text="B2", x=150, y=302, w=100, h=40),
+        OcrBlock(text="A1", x=10, y=100, w=100, h=40),
+        OcrBlock(text="B1", x=20, y=300, w=100, h=40),
+        OcrBlock(text="A2", x=300, y=104, w=100, h=40),
+    ]
+    lines = cluster_ocr_lines(blocks)
+    assert [[block.text for block in line] for line in lines] == [["A1", "A2"], ["B1", "B2"]]
+    assert layout_text_lines(blocks) == ["A1  A2", "B1  B2"]
+    assert layout_text_lines([]) == []
+    # y 中心差距超过容差（0.6 × 40 = 24）时拆成新行。
+    separated = [
+        OcrBlock(text="上", x=0, y=100, w=80, h=40),
+        OcrBlock(text="下", x=0, y=146, w=80, h=40),
+    ]
+    assert layout_text_lines(separated) == ["上", "下"]
+
+
+def test_report_model_reads_ocr_items_and_skips_bad_data(tmp_path: Path) -> None:
+    from mrec.report.model import OcrBlock, load_report_document
+
+    store, session_id, directory = _new_session(tmp_path, "坐标模型")
+    _write_layout_fixture(store, session_id, directory)
+    store.write_json(
+        directory / "frames_ai.json",
+        {
+            "frames": [
+                {
+                    "id": "layout",
+                    "ts": 1000,
+                    "file": "frames/layout.jpg",
+                    "ocr_text": "标题\n正文\n坏数据",
+                    "ocr_size": [1920, 1080],
+                    "ocr_items": [
+                        {"text": "标题", "box": [192, 108, 480, 54], "score": 0.97},
+                        {"text": "正文", "box": [960, 540, 300, 40]},
+                        {"text": "负坐标", "box": [-1, 10, 100, 20], "score": 0.8},
+                        {"text": "零尺寸", "box": [10, 10, 0, 20], "score": 0.8},
+                        {"text": "非数值", "box": [10, 10, "x", 20], "score": 0.8},
+                        {"text": "", "box": [10, 10, 100, 20], "score": 0.8},
+                    ],
+                },
+                {
+                    "id": "bad-size",
+                    "ts": 2000,
+                    "file": "frames/layout.jpg",
+                    "ocr_text": "尺寸坏了",
+                    "ocr_size": [1920, -1],
+                    "ocr_items": [{"text": "不应渲染", "box": [10, 10, 100, 20], "score": 0.9}],
+                },
+            ]
+        },
+    )
+    document = load_report_document(store, session_id)
+    first, second = document.frames
+    assert first.ocr_size == (1920.0, 1080.0)
+    assert first.ocr_items == [
+        OcrBlock(text="标题", x=192.0, y=108.0, w=480.0, h=54.0, score=0.97),
+        OcrBlock(text="正文", x=960.0, y=540.0, w=300.0, h=40.0, score=None),
+    ]
+    assert second.ocr_size is None and second.ocr_items == []
+
+
+def test_html_renders_ocr_canvas_with_percentages_and_keeps_plain_ocr(tmp_path: Path) -> None:
+    store, session_id, directory = _new_session(tmp_path, "坐标画布")
+    _write_layout_fixture(store, session_id, directory)
+
+    outputs = ReportBuilder(store).build(session_id)
+    report_html = _read(Path(outputs["html"]))
+    export_html = _read(Path(outputs["export_html"]))
+
+    for html in (report_html, export_html):
+        assert html.count('class="ocr-layout"') == 1
+        assert html.count('class="ocr-block searchable"') == 4
+        assert "<summary class=\"ocr-layout-head\"><span>按原图布局</span>" in html
+        assert "aspect-ratio:1920 / 1080;" in html
+        assert 'class="ocr-layout-canvas"' in html
+        assert "container-type: inline-size" in html
+        assert "max(8px," in html and "cqw)" in html
+        assert "overflow: hidden;" in html
+        # 百分比坐标由原图像素换算而来（A1: x=192/1920, y=108/1080）。
+        assert "left:10.000%;top:10.000%;width:25.000%;height:10.000%" in html
+        assert "left:50.000%;top:50.000%;width:10.000%;height:5.000%" in html
+        assert "left:5.000%;top:50.000%;width:20.000%;height:5.000%" in html
+        assert "left:50.000%;top:9.630%;width:10.000%;height:10.000%" in html
+        # 纯文本 OCR 列表与旧帧仍保留。
+        assert '<div class="frame-text ocr">' in html
+        assert "A1  A2" in html and "旧帧只有文字" in html
+        # 坏 item 与坏 size 不渲染。
+        assert "坏块" not in html
+        assert "无效尺寸块" not in html
+
+    assert "src=\"data:image/jpeg;base64," in export_html
+    assert "src=\"frames/" not in export_html
+
+
+def test_old_report_without_coordinates_stays_unchanged(tmp_path: Path) -> None:
+    store, session_id, directory = _new_session(tmp_path)
+    _write_full_fixture(store, session_id, directory)
+
+    outputs = ReportBuilder(store).build(session_id)
+    report_html = _read(Path(outputs["html"]))
+    export_html = _read(Path(outputs["export_html"]))
+    report_md = _read(Path(outputs["md"]))
+
+    for html in (report_html, export_html):
+        assert "ocr-layout" not in html
+        assert "按原图布局" not in html
+        assert "ocr-block" not in html
+        assert "container-type" not in html
+        assert "aspect-ratio" not in html
+        assert '<div class="frame-text ocr">' in html
+    assert "文字版式" not in report_md
+    if HAS_DOCX:
+        from docx import Document
+
+        doc = Document(str(Path(outputs["docx"])))
+        assert all("文字版式" not in paragraph.text for paragraph in doc.paragraphs)
+    if HAS_REPORTLAB:
+        import mrec.report.pdf_render as pdf_render
+        from mrec.report.model import load_report_document
+
+        calls: list[object] = []
+
+        def spy(items):
+            calls.append(list(items))
+            return ["不应出现"]
+
+        original = pdf_render.layout_text_lines
+        pdf_render.layout_text_lines = spy  # type: ignore[assignment]
+        try:
+            pdf_bytes = pdf_render.render_pdf(load_report_document(store, session_id))
+        finally:
+            pdf_render.layout_text_lines = original  # type: ignore[assignment]
+        assert pdf_bytes.startswith(b"%PDF-")
+        assert calls == []
+
+
+def test_markdown_docx_pdf_render_layout_lines_from_coordinates(tmp_path: Path) -> None:
+    store, session_id, directory = _new_session(tmp_path, "版式测试")
+    _write_layout_fixture(store, session_id, directory)
+
+    outputs = ReportBuilder(store).build(session_id)
+    report_md = _read(Path(outputs["md"]))
+    ocr_index = report_md.index("**OCR**")
+    layout_index = report_md.index("**文字版式**")
+    vlm_index = report_md.index("**画面描述**")
+    assert ocr_index < layout_index < vlm_index
+    layout_part = report_md[layout_index:vlm_index]
+    assert "A1  A2\nB1  B2" in layout_part
+    assert layout_part.index("A1  A2") < layout_part.index("B1  B2")
+    assert "```" in layout_part
+
+    if HAS_DOCX:
+        from docx import Document
+
+        doc = Document(str(Path(outputs["docx"])))
+        texts = [paragraph.text for paragraph in doc.paragraphs]
+        assert "文字版式" in texts
+        label_index = texts.index("文字版式")
+        assert texts[label_index + 1] == "A1  A2"
+        assert texts[label_index + 2] == "B1  B2"
+
+    if HAS_REPORTLAB:
+        import mrec.report.pdf_render as pdf_render
+        from mrec.report.model import load_report_document
+
+        document = load_report_document(store, session_id)
+        calls: list[list[object]] = []
+        original = pdf_render.layout_text_lines
+
+        def spy(items):
+            result = original(items)
+            calls.append(result)
+            return result
+
+        pdf_render.layout_text_lines = spy  # type: ignore[assignment]
+        try:
+            pdf_bytes = pdf_render.render_pdf(document)
+        finally:
+            pdf_render.layout_text_lines = original  # type: ignore[assignment]
+        assert pdf_bytes.startswith(b"%PDF-")
+        assert calls == [["A1  A2", "B1  B2"]]

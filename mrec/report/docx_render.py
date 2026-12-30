@@ -6,6 +6,7 @@ import io
 import re
 from typing import Any
 
+from .layout import layout_text_lines
 from .model import (
     EMPTY_SUMMARY_NOTE,
     Frame,
@@ -448,6 +449,16 @@ def render_docx(document: ReportDocument, config: dict[str, Any] | None = None) 
             label_paragraph.paragraph_format.keep_with_next = True
             style_run(label_paragraph.add_run("OCR"), size=8, bold=True, color=GOLD)
             para(frame.ocr_text, size=9.8, color=INK_SOFT, space_after=4)
+        if frame.ocr_items and frame.ocr_size:
+            layout_lines = layout_text_lines(frame.ocr_items)
+            if layout_lines:
+                layout_label = doc.add_paragraph()
+                layout_label.paragraph_format.space_before = Pt(2)
+                layout_label.paragraph_format.space_after = Pt(1)
+                layout_label.paragraph_format.keep_with_next = True
+                style_run(layout_label.add_run("文字版式"), size=8, bold=True, color=GOLD)
+                for layout_line in layout_lines:
+                    para(layout_line, size=9.2, color=INK_SOFT, space_after=1)
         if frame.vlm_description:
             label_paragraph = doc.add_paragraph()
             label_paragraph.paragraph_format.space_before = Pt(3)

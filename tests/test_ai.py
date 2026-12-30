@@ -596,6 +596,7 @@ class FakeProvider:
         self.roles: list[str] = []
         self.report_calls = 0
         self.ocr_messages: list[Any] = []
+        self.ocr_payloads: list[str] | None = None
         self.vlm_messages: list[Any] = []
         self.llm_messages: list[Any] = []
 
@@ -623,8 +624,12 @@ def _install_fake_provider(monkeypatch: pytest.MonkeyPatch, provider: FakeProvid
             if self.role_name == "ocr":
                 provider.ocr_calls += 1
                 provider.ocr_messages.append(messages)
-                text = "架构图\n延迟目标 200ms" if provider.ocr_calls == 1 else LONG_OCR
-                return {"text": json.dumps({"text": text}, ensure_ascii=False), "usage": {}, "raw": {"kind": "ocr"}}
+                if provider.ocr_payloads:
+                    raw_text = provider.ocr_payloads[(provider.ocr_calls - 1) % len(provider.ocr_payloads)]
+                else:
+                    text = "架构图\n延迟目标 200ms" if provider.ocr_calls == 1 else LONG_OCR
+                    raw_text = json.dumps({"text": text}, ensure_ascii=False)
+                return {"text": raw_text, "usage": {}, "raw": {"kind": "ocr"}}
             if self.role_name == "vision":
                 provider.vlm_calls += 1
                 provider.vlm_messages.append(messages)
@@ -1261,3 +1266,130 @@ def test_pipeline_dual_track_ignores_diarize_mixed(tmp_path: Path, monkeypatch: 
     assert "说话人 1" in format_transcript(
         [{"start_ms": 0, "end_ms": 1000, "speaker": "spk0", "text": "甲"}]
     )
+
+
+# ---------------------------------------------------------------------------
+# OCR 坐标结果解析与持久化
+# ---------------------------------------------------------------------------
+
+
+def test_parse_ocr_result_with_items_size_and_legacy_fallbacks() -> None:
+    raw = json.dumps(
+        {
+            "text": " 标题\n正文 ",
+            "size": [1920, 1080],
+            "items": [
+                {"text": " 标题 ", "box": [100, 80, 400, 60], "score": 0.98},
+                {"text": "正文", "box": [120.5, 200, 300, 40]},
+                {"text": "无 score 坏框", "box": [1, 2, 3], "score": 0.5},
+                {"text": "负宽", "box": [10, 10, -5, 20], "score": 0.5},
+                {"text": "负坐标", "box": [-1, 10, 50, 20], "score": 0.5},
+                {"text": "", "box": [10, 10, 50, 20], "score": 0.5},
+                {"text": "坏分数", "box": [10, 10, 50, 20], "score": "high"},
+                {"text": 123, "box": [10, 10, 50, 20], "score": 0.5},
+                "not-a-dict",
+            ],
+        },
+        ensure_ascii=False,
+    )
+    text, items, size = pipeline_mod._parse_ocr_result(raw)
+    assert text == "标题\n正文"
+    assert size == [1920, 1080]
+    assert items == [
+        {"text": "标题", "box": [100.0, 80.0, 400.0, 60.0], "score": 0.98},
+        {"text": "正文", "box": [120.5, 200.0, 300.0, 40.0]},
+        {"text": "坏分数", "box": [10.0, 10.0, 50.0, 20.0]},
+    ]
+
+    # 旧格式（只有 text）与纯文本：保留 ocr_text，不带坐标。
+    text, items, size = pipeline_mod._parse_ocr_result(json.dumps({"text": "旧格式"}, ensure_ascii=False))
+    assert (text, items, size) == ("旧格式", [], None)
+    text, items, size = pipeline_mod._parse_ocr_result("纯文本 OCR\n第二行")
+    assert (text, items, size) == ("纯文本 OCR\n第二行", [], None)
+
+    # size 非法时 items 不可用于渲染，只保留 text。
+    for bad_size in ([0, 1080], [1920], [-1, 10], ["1920", 1080], None):
+        raw_bad = json.dumps(
+            {
+                "text": "仅文字",
+                "size": bad_size,
+                "items": [{"text": "块", "box": [10, 10, 50, 20], "score": 0.9}],
+            },
+            ensure_ascii=False,
+        )
+        text, items, size = pipeline_mod._parse_ocr_result(raw_bad)
+        assert text == "仅文字" and items == [] and size is None
+
+
+def test_parse_ocr_result_caps_items_at_2000() -> None:
+    raw = json.dumps(
+        {
+            "text": "很多行",
+            "size": [1000, 1000],
+            "items": [
+                {"text": f"t{index}", "box": [0, index % 900, 10, 10], "score": 0.9}
+                for index in range(2005)
+            ],
+        },
+        ensure_ascii=False,
+    )
+    _, items, size = pipeline_mod._parse_ocr_result(raw)
+    assert size == [1000, 1000]
+    assert len(items) == 2000
+    assert items[0]["text"] == "t0" and items[-1]["text"] == "t1999"
+
+
+def test_pipeline_persists_ocr_items_and_size_in_outputs_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = FakeProvider()
+    provider.ocr_payloads = [
+        json.dumps(
+            {
+                "text": "标题\n右侧正文",
+                "size": [1920, 1080],
+                "items": [
+                    {"text": "标题", "box": [192, 108, 480, 54], "score": 0.97},
+                    {"text": "右侧正文", "box": [960, 540, 300, 40]},
+                    {"text": "坏框", "box": [10, 10, 0, 20], "score": 0.5},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        json.dumps({"text": "旧格式文字"}, ensure_ascii=False),
+    ]
+    store, sid, provider, config, _ = _make_env(tmp_path, monkeypatch, provider=provider)
+    directory = store.session_dir(sid)
+
+    result = _run_pipeline(store, config, provider)(sid)
+
+    assert result["status"] == "done"
+    frames_ai = store.read_json(directory / "frames_ai.json")
+    first, second = frames_ai["frames"]
+    assert first["ocr_text"] == "标题\n右侧正文"
+    assert first["ocr_size"] == [1920, 1080]
+    assert first["ocr_items"] == [
+        {"text": "标题", "box": [192.0, 108.0, 480.0, 54.0], "score": 0.97},
+        {"text": "右侧正文", "box": [960.0, 540.0, 300.0, 40.0]},
+    ]
+    assert second["ocr_text"] == "旧格式文字"
+    assert second["ocr_items"] == [] and second["ocr_size"] is None
+
+    cached_first = store.read_json(directory / "cache/frames_ai/f1.json")
+    assert cached_first["ocr_size"] == [1920, 1080]
+    assert cached_first["ocr_items"] == first["ocr_items"]
+
+    # 续跑命中缓存：字段从 cache 恢复，不再调用 OCR。
+    result2 = _run_pipeline(store, config, provider)(sid)
+    assert result2["status"] == "done"
+    assert provider.ocr_calls == 2
+    frames_ai2 = store.read_json(directory / "frames_ai.json")
+    assert frames_ai2["frames"][0]["ocr_items"] == first["ocr_items"]
+    assert frames_ai2["frames"][0]["ocr_size"] == [1920, 1080]
+    assert frames_ai2["frames"][1]["ocr_items"] == [] and frames_ai2["frames"][1]["ocr_size"] is None
+
+
+def test_ocr_prompt_version_bumped_for_coordinates() -> None:
+    from mrec.ai.prompts import OCR_PROMPT_VERSION
+
+    assert OCR_PROMPT_VERSION == "ocr-v2"

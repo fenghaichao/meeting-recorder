@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -566,6 +567,79 @@ def _load_summary(store: SessionStore, directory: Path) -> Summary:
 
 
 @dataclass
+class OcrBlock:
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
+    score: float | None = None
+
+
+MAX_OCR_ITEMS = 2000
+
+
+def _parse_ocr_size(raw: Any) -> tuple[float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    values: list[float] = []
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            return None
+        values.append(number)
+    return (values[0], values[1])
+
+
+def _parse_ocr_items(raw: Any, size: tuple[float, float] | None) -> list[OcrBlock]:
+    if size is None or not isinstance(raw, list):
+        return []
+    blocks: list[OcrBlock] = []
+    for entry in raw:
+        if len(blocks) >= MAX_OCR_ITEMS:
+            break
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        box = entry.get("box")
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            coords = list(box)
+        elif all(key in entry for key in ("x", "y", "w", "h")):
+            coords = [entry.get("x"), entry.get("y"), entry.get("w"), entry.get("h")]
+        else:
+            continue
+        values: list[float] = []
+        for value in coords:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                values = []
+                break
+            number = float(value)
+            if not math.isfinite(number):
+                values = []
+                break
+            values.append(number)
+        if len(values) != 4:
+            continue
+        x, y, w, h = values
+        if x < 0 or y < 0 or w <= 0 or h <= 0:
+            continue
+        score_raw = entry.get("score")
+        score: float | None = None
+        if (
+            not isinstance(score_raw, bool)
+            and isinstance(score_raw, (int, float))
+            and math.isfinite(float(score_raw))
+        ):
+            score = float(score_raw)
+        blocks.append(OcrBlock(text=text.strip(), x=x, y=y, w=w, h=h, score=score))
+    return blocks
+
+
+@dataclass
 class Frame:
     index: int
     id: str
@@ -580,6 +654,8 @@ class Frame:
     ocr_text: str
     vlm_description: str
     frame_type: str
+    ocr_items: list[OcrBlock] = field(default_factory=list)
+    ocr_size: tuple[float, float] | None = None
 
     @property
     def dom_id(self) -> str:
@@ -918,6 +994,8 @@ def _load_frames(
             reasons = [_as_text(reasons_raw)]
         reasons = [reason for reason in reasons if reason]
 
+        ocr_size = _parse_ocr_size(_lookup(record, ("ocr_size", "ocrSize")))
+        ocr_items = _parse_ocr_items(_lookup(record, ("ocr_items", "ocrItems")), ocr_size)
         frames.append(
             Frame(
                 index=index,
@@ -933,6 +1011,8 @@ def _load_frames(
                 ocr_text=_first_text(record, ("ocr_text", "ocr", "ocr_result", "ocrText")),
                 vlm_description=_first_text(record, ("vlm_description", "vlm", "vlm_text", "vision_description", "description")),
                 frame_type=_first_text(record, ("frame_type", "frameType", "type", "category")),
+                ocr_items=ocr_items,
+                ocr_size=ocr_size,
             )
         )
     return frames, marks

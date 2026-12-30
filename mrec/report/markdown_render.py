@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .layout import layout_text_lines
 from .model import (
     EMPTY_SUMMARY_NOTE,
     Frame,
@@ -149,6 +150,13 @@ def _frame_md(frame: Frame, *, heading: bool = False) -> list[str]:
         lines += ["_（截图不可用）_", ""]
     if frame.ocr_text:
         lines += ["**OCR**", "", _md_block(frame.ocr_text), ""]
+    if frame.ocr_items and frame.ocr_size:
+        layout_lines = layout_text_lines(frame.ocr_items)
+        if layout_lines:
+            layout_text = "\n".join(layout_lines)
+            runs = [len(run) for run in re.findall(r"`+", layout_text)]
+            fence = "`" * max([3] + [run + 1 for run in runs])
+            lines += ["**文字版式**", "", fence, layout_text, fence, ""]
     if frame.vlm_description:
         lines += ["**画面描述**", "", _md_block(frame.vlm_description), ""]
     return lines
