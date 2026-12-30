@@ -120,7 +120,7 @@ $env:DEEPSEEK_API_KEY = "sk-your-deepseek-key"
 
 `ai.asr` 还支持整段单请求与说话人分离：
 
-- `diarize_mixed`（默认 `false`）：仅对 `mixed` 单轨（如导入的视频混音）生效。开启后不再按 `chunk_minutes` 切片，而是把整段 `mixed.flac` 作为一次请求发送；协议为 `openai` 时附加表单字段 `spk=true`，服务端返回的 `spk0`/`spk1` 等说话人标签会映射为报告中的「说话人 1」「说话人 2」…。`sys`/`mic` 双轨录制路径不受影响，始终按 `chunk_minutes` 分片且不传 `spk`。
+- `diarize_mixed`（默认 `false`）：仅对 `mixed` 单轨（如导入的视频混音）生效。开启后不再按 `chunk_minutes` 切片，而是把整段 `mixed.flac` 作为一次请求发送；协议为 `openai` 时附加表单字段 `spk=true`，服务端返回的 `spk0`/`spk1` 等说话人标签会映射为报告中的「说话人 1」「说话人 2」…。开启 `diarize_mixed: true` 时 `timeout_s` 自动按 3600 生效（无需手调）。`sys`/`mic` 双轨录制路径不受影响，始终按 `chunk_minutes` 分片且不传 `spk`。
 - `diarize_max_minutes`（默认 120，范围 1–480 分钟）：`mixed` 音轨允许整段单请求的最大时长；超过该时长时记录一条警告并回退到原来的分片逻辑（不传 `spk`，说话人保持 `unknown`）。
 
 **重要说明**

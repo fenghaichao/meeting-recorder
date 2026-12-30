@@ -148,6 +148,9 @@ class OpenAICompatibleClient:
             raise AIError(f"AI 角色「{self.role_name}」的 timeout_s 配置无效", retryable=False) from exc
         if self.timeout_s <= 0:
             raise AIError(f"AI 角色「{self.role_name}」的 timeout_s 必须大于 0", retryable=False)
+        if self.role.get("diarize_mixed") is True:
+            # 配置层已归一化；直接构造角色参数时也保持整段分离有效超时一致。
+            self.timeout_s = 3600.0
         try:
             self.max_retries = max(0, int(self.role.get("max_retries", 0) or 0))
         except (TypeError, ValueError) as exc:

@@ -216,6 +216,16 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigError("update.repo 必须是 owner/name 形式")
 
 
+def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
+    """规范化派生配置：开启整段说话人分离时 ASR 有效超时固定为 3600 秒。"""
+    ai = config.get("ai") if isinstance(config, dict) else None
+    if isinstance(ai, dict):
+        asr = ai.get("asr")
+        if isinstance(asr, dict) and asr.get("diarize_mixed") is True:
+            asr["timeout_s"] = 3600
+    return config
+
+
 def load_raw_config(path: str | Path) -> dict[str, Any]:
     """读取 YAML 并补齐默认值（保留 ${ENV} 占位符）。"""
     config_path = Path(path)
@@ -230,7 +240,7 @@ def load_raw_config(path: str | Path) -> dict[str, Any]:
         loaded = {}
     merged = deep_merge(DEFAULT_CONFIG, loaded)
     validate_config(merged)
-    return merged
+    return normalize_config(merged)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -331,6 +341,7 @@ class ConfigManager:
         with self._lock:
             merged = deep_merge(self._raw, cleaned)
             validate_config(merged)
+            normalize_config(merged)
             resolved = expand_env(merged)
             validate_config(resolved)
             text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)

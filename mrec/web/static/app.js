@@ -3489,8 +3489,19 @@
     addField({
       id: `${prefix}-timeout_s`, label: '超时时间（秒）',
       control: configInput({ id: `${prefix}-timeout_s`, field: 'timeout_s', value: safeCfg.timeout_s, type: 'number', min: 5, max: timeoutMax, step: 1 }),
-      hint: role === 'asr' ? '5–3600 秒。' : '5–900 秒。',
+      hint: role === 'asr' ? '5–3600 秒；开启整段分离时超时按 3600 秒生效。' : '5–900 秒。',
     });
+    if (role === 'asr') {
+      const diarizeToggle = $(`#${prefix}-diarize_mixed`, card);
+      const timeoutInput = $(`#${prefix}-timeout_s`, card);
+      if (diarizeToggle && timeoutInput) {
+        diarizeToggle.addEventListener('change', () => {
+          if (!diarizeToggle.checked) return;
+          const current = Number(timeoutInput.value);
+          if (!Number.isFinite(current) || current < 3600) timeoutInput.value = '3600';
+        });
+      }
+    }
     addField({
       id: `${prefix}-max_retries`, label: '最大重试次数',
       control: configInput({ id: `${prefix}-max_retries`, field: 'max_retries', value: safeCfg.max_retries, type: 'number', min: 0, max: 10, step: 1 }),

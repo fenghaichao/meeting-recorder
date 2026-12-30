@@ -5,6 +5,7 @@ import json
 import pytest
 import yaml
 
+from mrec.ai.client import OpenAICompatibleClient
 from mrec.core import (
     ConfigError,
     ConfigManager,
@@ -16,7 +17,7 @@ from mrec.core import (
     format_duration,
     validate_config,
 )
-from mrec.core.config import DEFAULT_CONFIG
+from mrec.core.config import DEFAULT_CONFIG, load_raw_config
 
 
 def test_clock_relative_and_epoch():
@@ -200,3 +201,55 @@ def test_config_timeout_asr_3600_others_stay_900(tmp_path):
         manager.update({"ai": {"ocr": {"timeout_s": 901}}})
     manager.update({"ai": {"llm": {"timeout_s": 900}}})
     assert manager.resolved["ai"]["llm"]["timeout_s"] == 900
+
+
+def test_config_diarize_mixed_forces_timeout_3600(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump({"ai": {"asr": {"api_key": "k", "diarize_mixed": True, "timeout_s": 180}}}),
+        encoding="utf-8",
+    )
+    raw = load_raw_config(path)
+    assert raw["ai"]["asr"]["timeout_s"] == 3600
+
+    manager = ConfigManager(path)
+    assert manager.raw["ai"]["asr"]["timeout_s"] == 3600
+    assert manager.resolved["ai"]["asr"]["timeout_s"] == 3600
+    assert manager.public()["ai"]["asr"]["timeout_s"] == 3600
+    client = OpenAICompatibleClient(manager.resolved["ai"]["asr"], role_name="asr")
+    try:
+        assert client.timeout_s == 3600.0
+    finally:
+        client.close()
+
+    # 配置写 3600 保持 3600；更新为 true + 180 时有效值仍强制 3600。
+    manager.update({"ai": {"asr": {"diarize_mixed": True, "timeout_s": 3600}}})
+    assert manager.resolved["ai"]["asr"]["timeout_s"] == 3600
+    manager.update({"ai": {"asr": {"diarize_mixed": True, "timeout_s": 180}}})
+    assert manager.resolved["ai"]["asr"]["timeout_s"] == 3600
+    assert manager.public()["ai"]["asr"]["timeout_s"] == 3600
+    # 关闭开关后按原 timeout_s 行为不变。
+    manager.update({"ai": {"asr": {"diarize_mixed": False, "timeout_s": 180}}})
+    assert manager.resolved["ai"]["asr"]["timeout_s"] == 180
+    assert manager.public()["ai"]["asr"]["timeout_s"] == 180
+
+    # 非法 timeout 不因开启 diarize_mixed 被静默放过。
+    with pytest.raises(ConfigError):
+        manager.update({"ai": {"asr": {"diarize_mixed": True, "timeout_s": 3601}}})
+
+    # 直接构造客户端时也保持整段分离有效超时一致。
+    direct = OpenAICompatibleClient(
+        {
+            "base_url": "http://127.0.0.1:9/v1",
+            "api_key": "k",
+            "model": "m",
+            "protocol": "openai",
+            "diarize_mixed": True,
+            "timeout_s": 180,
+        },
+        role_name="asr",
+    )
+    try:
+        assert direct.timeout_s == 3600.0
+    finally:
+        direct.close()
